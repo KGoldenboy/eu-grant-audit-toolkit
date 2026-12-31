@@ -1,0 +1,28 @@
+{
+  "contributor": { "github_handle": "your-github-handle" },
+  "site_base": "https://transparence-europe.encouragingskylark16.chatgpt.site",
+  "models": [
+    {
+      "slug": "chatgpt-gpt41",
+      "label": "ChatGPT GPT-4.1",
+      "provider": "openai_compatible",
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "model_id": "gpt-4.1",
+      "effort": "high",
+      "priority": 0,
+      "brand": "openai"
+    },
+    {
+      "slug": "grok-3",
+      "label": "Grok 3",
+      "provider": "openai_compatible",
+      "base_url": "https://api.x.ai/v1",
+      "api_key_env": "XAI_API_KEY",
+      "model_id": "grok-3",
+      "effort": "high",
+      "priority": 1,
+      "brand": "xai"
+    }
+  ]
+}

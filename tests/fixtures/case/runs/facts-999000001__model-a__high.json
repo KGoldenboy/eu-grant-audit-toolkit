@@ -1,0 +1,127 @@
+{
+  "id": "999000001",
+  "model": "Demo Model A",
+  "reasoning_effort": "high",
+  "sources_consulted": [
+    {
+      "ref": "[1]",
+      "url": "https://cordis.europa.eu/project/id/999000001/fr",
+      "date": "2026-12-31",
+      "consulted": "2026-12-31",
+      "version": "2026",
+      "nature": "Fiche primaire CORDIS /fr"
+    },
+    {
+      "ref": "[2]",
+      "url": "https://ec.europa.eu/budget/financial-transparency-system/help.html",
+      "date": "2026-12-31",
+      "consulted": "2026-12-31",
+      "version": "2026",
+      "nature": "Aide FTS"
+    },
+    {
+      "ref": "[3]",
+      "url": "https://cordis.europa.eu/project/id/999000001/reporting",
+      "date": "2026-12-31",
+      "consulted": "2026-12-31",
+      "version": "2026",
+      "nature": "Reporting CORDIS"
+    }
+  ],
+  "verdict": {
+    "Constat": "Analyse simple",
+    "Résultat du calcul": "Calcul reproduit",
+    "Signalement associé": "Aucun",
+    "Pertinence": "Intérêt documenté"
+  },
+  "cordis": {
+    "convention": "999000001",
+    "plafond_ue": "1000000.00",
+    "cout_total": "1100000.00",
+    "coordinateur": "Demo Coordinator Org",
+    "pays_coordinateur": "FR",
+    "debut": "2023-01-01",
+    "fin": "2026-12-31",
+    "statut": "TERMINATED",
+    "signature_ce": "2022-12-01",
+    "resiliation": "2024-06-30",
+    "project_csv_line": 2,
+    "org_csv_lines": [
+      2,
+      3
+    ],
+    "org_rows": 2,
+    "roles": {
+      "coordinator": 1,
+      "participant": 1
+    },
+    "beneficiaries": [
+      {
+        "organisationID": "900000001",
+        "name": "Demo Coordinator Org",
+        "role": "coordinator",
+        "endOfParticipation": "false",
+        "netEcContribution": "600000.00"
+      },
+      {
+        "organisationID": "900000002",
+        "name": "Demo Partner Org",
+        "role": "participant",
+        "endOfParticipation": "false",
+        "netEcContribution": "400000.00"
+      }
+    ],
+    "sum_net_ec_contribution": "1000000.00",
+    "gap": "0.00"
+  },
+  "fts": {
+    "years_checked": [
+      2022
+    ],
+    "missing_years": [
+      2020,
+      2021,
+      2023,
+      2024
+    ],
+    "files": [
+      "2022_FTS_dataset_en.csv"
+    ],
+    "exact_project_id_hits": 1,
+    "acronym_hits": 1,
+    "references": [
+      {
+        "year": 2022,
+        "ref": "JAG.999001.1",
+        "A": "900000",
+        "B": "100000",
+        "consumed": "500000",
+        "lines": [
+          2
+        ]
+      }
+    ],
+    "conflicts": [],
+    "lines": {
+      "Engagement initial FTS": "900000",
+      "Variation FTS": "100000",
+      "Paiements FTS": "500000",
+      "Part payée": "50.00 %"
+    },
+    "engagements": {
+      "A": "900000",
+      "B": "100000",
+      "revised": "1000000",
+      "consumed": "500000"
+    }
+  },
+  "qualitative_claims": [
+    {
+      "ref": "[1]",
+      "quote": "Projet clôturé le 30 Juin 2024"
+    }
+  ],
+  "limitations": [
+    "Données FTS limitées à l’année 2022 dans la fixture."
+  ]
+}

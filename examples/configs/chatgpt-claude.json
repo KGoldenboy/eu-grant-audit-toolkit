@@ -1,0 +1,28 @@
+{
+  "contributor": { "github_handle": "your-github-handle" },
+  "site_base": "https://transparence-europe.encouragingskylark16.chatgpt.site",
+  "models": [
+    {
+      "slug": "chatgpt-gpt41",
+      "label": "ChatGPT GPT-4.1",
+      "provider": "openai_compatible",
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "model_id": "gpt-4.1",
+      "effort": "high",
+      "priority": 0,
+      "brand": "openai"
+    },
+    {
+      "slug": "claude-sonnet",
+      "label": "Claude Sonnet",
+      "provider": "anthropic",
+      "base_url": "https://api.anthropic.com/v1/messages",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "model_id": "claude-sonnet-4-5",
+      "effort": "high",
+      "priority": 1,
+      "brand": "anthropic"
+    }
+  ]
+}

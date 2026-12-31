@@ -1,0 +1,7 @@
+URLs des pièces primaires (consultées le 2026-12-31) :
+[1] https://cordis.europa.eu/project/id/999000001/fr
+    copie locale : raw/cordis_999000001.txt
+[2] https://ec.europa.eu/budget/financial-transparency-system/help.html
+    copie locale : raw/fts_help.html ; CSV locaux : raw/2022_FTS_dataset_en.csv
+[3] https://cordis.europa.eu/project/id/999000001/reporting
+    copie locale : raw/cordis_999000001_reporting.txt

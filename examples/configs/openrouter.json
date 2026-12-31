@@ -1,0 +1,28 @@
+{
+  "contributor": { "github_handle": "your-github-handle" },
+  "site_base": "https://transparence-europe.encouragingskylark16.chatgpt.site",
+  "models": [
+    {
+      "slug": "openrouter-gpt",
+      "label": "OpenRouter GPT",
+      "provider": "openai_compatible",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "model_id": "openai/gpt-4.1",
+      "effort": "high",
+      "priority": 0,
+      "brand": "openai"
+    },
+    {
+      "slug": "openrouter-claude",
+      "label": "OpenRouter Claude",
+      "provider": "openai_compatible",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "model_id": "anthropic/claude-sonnet-4.5",
+      "effort": "high",
+      "priority": 1,
+      "brand": "anthropic"
+    }
+  ]
+}

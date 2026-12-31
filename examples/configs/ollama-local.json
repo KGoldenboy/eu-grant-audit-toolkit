@@ -1,0 +1,28 @@
+{
+  "contributor": { "github_handle": "your-github-handle" },
+  "site_base": "https://transparence-europe.encouragingskylark16.chatgpt.site",
+  "models": [
+    {
+      "slug": "ollama-qwen",
+      "label": "Ollama Qwen local",
+      "provider": "openai_compatible",
+      "base_url": "http://localhost:11434/v1",
+      "api_key_env": "",
+      "model_id": "qwen2.5:14b",
+      "effort": "high",
+      "priority": 0,
+      "brand": "qwen"
+    },
+    {
+      "slug": "ollama-llama",
+      "label": "Ollama Llama local",
+      "provider": "openai_compatible",
+      "base_url": "http://localhost:11434/v1",
+      "api_key_env": "",
+      "model_id": "llama3.1:8b",
+      "effort": "high",
+      "priority": 1,
+      "brand": "other"
+    }
+  ]
+}
