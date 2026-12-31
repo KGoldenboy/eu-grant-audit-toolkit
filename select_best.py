@@ -452,15 +452,22 @@ def evaluate_candidate(cand, case_id, case_dir, runs_dir, registry, expected, me
     result["checks"] = checks
     result["verdict"] = facts.get("verdict", {})
     result["eligible"] = all(checks.values())
-    result["score"] = (
-        -len(warnings),
-        citations["probative_valid"],
-        citations["structured_probative_valid"],
-        trace_count,
-        int(result["margin_ok"]),
-        -cand["priority"],
-    )
+    result["score"] = ranking_key(result, cand["priority"])
     return result
+
+
+def ranking_key(result, priority):
+    citations = result.get("citations", {})
+    probative = citations.get("probative_valid", 0)
+    return (
+        -result.get("warning_count", 0),
+        min(probative, 2),
+        result.get("trace_count", 0),
+        probative,
+        citations.get("structured_probative_valid", 0),
+        int(result.get("margin_ok", False)),
+        -priority,
+    )
 
 
 def verdict_diff(c1, c2):

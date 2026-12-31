@@ -10,8 +10,10 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,6 +25,8 @@ CASES_DIR = Path(os.environ.get("TE_CASES_DIR", str(ROOT / "cases")))
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 CHECKER = ROOT / "check_format_only.py"
 DEFAULT_TIMEOUT = int(os.environ.get("TE_LLM_TIMEOUT", "180"))
+USER_AGENT = "eu-grant-audit/1.0"
+_SUMMARY_LOCK = threading.Lock()
 
 SYSTEM_PROMPT = (
     "Tu produis un rapport d'audit citoyen en français selon PROD-PROTOCOL.md et consignes-ia.md. "
@@ -109,7 +113,36 @@ def _content_text(content):
     return str(content or "")
 
 
-def call_model(model, system, messages, timeout=DEFAULT_TIMEOUT):
+def _extra_headers(model, session):
+    headers = {"User-Agent": USER_AGENT}
+    if session:
+        headers["x-opencode-session"] = session
+    custom = model.get("headers")
+    if isinstance(custom, dict):
+        for k, v in custom.items():
+            if str(k).lower() == "authorization":
+                continue
+            headers[str(k)] = str(v)
+    return headers
+
+
+def estimate_cost(model, usage):
+    """Coût estimé depuis model["pricing"] (USD par million de tokens), sans double-compter cached_tokens."""
+    pricing = model.get("pricing")
+    if not isinstance(pricing, dict):
+        return None
+    pin = float(pricing.get("input", 0) or 0)
+    pout = float(pricing.get("output", 0) or 0)
+    pcached = float(pricing.get("cached_input", pin) or 0)
+    pcwrite = float(pricing.get("cache_write", 0) or 0)
+    ti = int(usage.get("input", 0) or 0)
+    to = int(usage.get("output", 0) or 0)
+    cr = min(int(usage.get("cached", 0) or 0), ti)
+    cw = int(usage.get("cache_write", 0) or 0)
+    return (max(0, ti - cr) * pin + cr * pcached + to * pout + cw * pcwrite) / 1_000_000
+
+
+def call_model(model, system, messages, timeout=DEFAULT_TIMEOUT, session=None):
     provider = str(model.get("provider") or "openai_compatible")
     base = str(model.get("base_url") or "").rstrip("/")
     model_id = str(model.get("model_id") or model.get("slug") or "")
@@ -125,6 +158,7 @@ def call_model(model, system, messages, timeout=DEFAULT_TIMEOUT):
         headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
         if key:
             headers["x-api-key"] = key
+        headers.update(_extra_headers(model, session))
         payload = {
             "model": model_id,
             "max_tokens": int(model.get("max_tokens", 8192)),
@@ -136,7 +170,10 @@ def call_model(model, system, messages, timeout=DEFAULT_TIMEOUT):
         usage = resp.get("usage") or {}
         tin = int(usage.get("input_tokens") or 0)
         tout = int(usage.get("output_tokens") or 0)
-        return {"text": text, "usage": {"input": tin, "output": tout, "total": tin + tout}}
+        cached = int(usage.get("cache_read_input_tokens") or 0)
+        cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+        return {"text": text, "usage": {"input": tin, "output": tout, "total": tin + tout,
+                                       "cached": cached, "cache_write": cache_write, "reasoning": 0}}
     if base.endswith("/chat/completions"):
         url = base
     else:
@@ -144,12 +181,15 @@ def call_model(model, system, messages, timeout=DEFAULT_TIMEOUT):
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
+    headers.update(_extra_headers(model, session))
     payload = {
         "model": model_id,
         "messages": [{"role": "system", "content": system}] + messages,
     }
-    if model.get("temperature") is not None:
+    if model.get("send_temperature", True) and model.get("temperature") is not None:
         payload["temperature"] = model["temperature"]
+    if model.get("send_reasoning_effort") and model.get("effort"):
+        payload["reasoning_effort"] = model["effort"]
     resp = _http_post_json(url, headers, payload, timeout=timeout)
     choices = resp.get("choices") or []
     msg = choices[0].get("message", {}) if choices else {}
@@ -157,7 +197,13 @@ def call_model(model, system, messages, timeout=DEFAULT_TIMEOUT):
     usage = resp.get("usage") or {}
     tin = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
     tout = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-    return {"text": text, "usage": {"input": tin, "output": tout, "total": tin + tout}}
+    ptd = usage.get("prompt_tokens_details") or {}
+    ctd = usage.get("completion_tokens_details") or {}
+    cached = int(ptd.get("cached_tokens") or usage.get("cached_tokens") or 0)
+    reasoning = int(ctd.get("reasoning_tokens") or 0)
+    cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+    return {"text": text, "usage": {"input": tin, "output": tout, "total": tin + tout,
+                                   "cached": cached, "cache_write": cache_write, "reasoning": reasoning}}
 
 
 def run_check(md_path, facts_path):
@@ -170,19 +216,20 @@ def run_check(md_path, facts_path):
 
 def update_summary(case_dir, case_id, entry):
     path = case_dir / "runs" / "run-summary.json"
-    data = {"case_id": case_id, "runs": []}
-    if path.exists():
-        try:
-            old = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(old, dict) and isinstance(old.get("runs"), list):
-                data = old
-        except Exception:
-            pass
-    data["case_id"] = case_id
-    runs = [r for r in data["runs"] if not (r.get("slug") == entry["slug"] and r.get("effort") == entry["effort"])]
-    runs.append(entry)
-    data["runs"] = runs
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with _SUMMARY_LOCK:
+        data = {"case_id": case_id, "runs": []}
+        if path.exists():
+            try:
+                old = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(old, dict) and isinstance(old.get("runs"), list):
+                    data = old
+            except Exception:
+                pass
+        data["case_id"] = case_id
+        runs = [r for r in data["runs"] if not (r.get("slug") == entry["slug"] and r.get("effort") == entry["effort"])]
+        runs.append(entry)
+        data["runs"] = runs
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
 
 
@@ -195,10 +242,14 @@ def run_for_model(case_id, case_dir, model, max_corrections=2):
     md_path.parent.mkdir(parents=True, exist_ok=True)
     started = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     t0 = time.time()
-    tokens_in = tokens_out = 0
+    tokens_in = tokens_out = tokens_cached = tokens_reasoning = 0
+    total_cost = 0.0
+    has_cost = False
+    attempts_detail = []
     turns = check_calls = 0
     status = "failed"
     error = None
+    session = f"audit-{case_id}-{slug}"
     system = SYSTEM_PROMPT
     context = load_case_context(case_id, case_dir)
     user = (
@@ -210,19 +261,41 @@ def run_for_model(case_id, case_dir, model, max_corrections=2):
     try:
         for attempt in range(max(0, int(max_corrections)) + 1):
             turns += 1
-            resp = call_model(model, system, messages)
-            tokens_in += resp["usage"]["input"]
-            tokens_out += resp["usage"]["output"]
+            t_attempt = time.time()
+            attempt_status = "error"
+            a_in = a_out = a_cached = a_reasoning = 0
+            a_cost = 0.0
+            resp = call_model(model, system, messages, session=session)
+            u = resp["usage"]
+            a_in, a_out = u["input"], u["output"]
+            a_cached = int(u.get("cached", 0) or 0)
+            a_reasoning = int(u.get("reasoning", 0) or 0)
+            tokens_in += a_in
+            tokens_out += a_out
+            tokens_cached += a_cached
+            tokens_reasoning += a_reasoning
+            cost = estimate_cost(model, u)
+            if cost is not None:
+                a_cost = cost
+                total_cost += cost
+                has_cost = True
             text = resp["text"]
             try:
                 md, facts = extract_envelope(text)
             except Exception as exc:
                 error = f"parse: {exc}"
+                attempt_status = "parse_failed"
                 if attempt >= max_corrections:
                     status = "failed_parse"
+                    attempts_detail.append({"attempt": attempt + 1, "duration_s": round(time.time() - t_attempt, 2),
+                                            "status": attempt_status, "tokens": {"input": a_in, "output": a_out},
+                                            "list_cost": round(a_cost, 8) if has_cost else None})
                     break
                 messages.append({"role": "assistant", "content": text})
                 messages.append({"role": "user", "content": f"Erreur de format ({exc}). Réponds uniquement avec l'objet JSON {{\"md\": ..., \"facts\": ...}} valide."})
+                attempts_detail.append({"attempt": attempt + 1, "duration_s": round(time.time() - t_attempt, 2),
+                                        "status": attempt_status, "tokens": {"input": a_in, "output": a_out},
+                                        "list_cost": round(a_cost, 8) if has_cost else None})
                 continue
             facts.setdefault("id", case_id)
             facts.setdefault("model", label)
@@ -234,8 +307,16 @@ def run_for_model(case_id, case_dir, model, max_corrections=2):
             if rc == 0:
                 status = "succeeded"
                 error = None
+                attempt_status = "succeeded"
+                attempts_detail.append({"attempt": attempt + 1, "duration_s": round(time.time() - t_attempt, 2),
+                                        "status": attempt_status, "tokens": {"input": a_in, "output": a_out},
+                                        "list_cost": round(a_cost, 8) if has_cost else None})
                 break
             error = out.strip()[:2000]
+            attempt_status = "format_failed"
+            attempts_detail.append({"attempt": attempt + 1, "duration_s": round(time.time() - t_attempt, 2),
+                                    "status": attempt_status, "tokens": {"input": a_in, "output": a_out},
+                                    "list_cost": round(a_cost, 8) if has_cost else None})
             if attempt >= max_corrections:
                 status = "failed_check"
                 break
@@ -251,6 +332,9 @@ def run_for_model(case_id, case_dir, model, max_corrections=2):
         "slug": slug, "label": label, "model_id": model.get("model_id"), "provider": model.get("provider"),
         "effort": effort, "started_at": started, "duration_s": round(time.time() - t0, 2),
         "tokens": {"input": tokens_in, "output": tokens_out, "total": tokens_in + tokens_out},
+        "tokens_detail": {"cached": tokens_cached, "reasoning": tokens_reasoning},
+        "cost": round(total_cost, 8) if has_cost else None,
+        "attempts": len(attempts_detail), "attempts_detail": attempts_detail,
         "turns": turns, "check_calls": check_calls, "status": status, "error": error,
         "files": [md_path.name, facts_path.name] if md_path.exists() else [],
     }
@@ -289,10 +373,16 @@ def main(argv=None):
     if not (case_dir / "facts-base.json").exists():
         print(f"FAIL: facts-base.json absent dans {case_dir} (lancer prepare_case.py)")
         return 1
-    rc = 0
-    for model in models:
-        rc = run_for_model(args.case_id, case_dir, model, max_corrections=args.max_corrections) or rc
-    return rc
+    if args.model or len(models) == 1:
+        rc = 0
+        for model in models:
+            rc = run_for_model(args.case_id, case_dir, model, max_corrections=args.max_corrections) or rc
+        return rc
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        results = list(ex.map(
+            lambda m: run_for_model(args.case_id, case_dir, m, max_corrections=args.max_corrections), models
+        ))
+    return 0 if all(r == 0 for r in results) else 1
 
 
 if __name__ == "__main__":

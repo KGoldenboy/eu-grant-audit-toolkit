@@ -1,28 +1,36 @@
 {
-  "contributor": { "github_handle": "your-github-handle" },
+  "contributor": {
+    "github_handle": "your-github-handle"
+  },
   "site_base": "https://transparence-europe.encouragingskylark16.chatgpt.site",
   "models": [
     {
       "slug": "kimi-k32-flash",
       "label": "Kimi K3.2 Flash",
       "provider": "openai_compatible",
-      "base_url": "https://REPLACE_WITH_YOUR_BASE_URL/v1",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
       "api_key_env": "OPENCODE_GO_API_KEY",
       "model_id": "kimi-k3.2-flash",
       "effort": "high",
       "priority": 0,
-      "brand": "other"
+      "brand": "other",
+      "send_temperature": false,
+      "send_reasoning_effort": true,
+      "usage_url": "https://opencode.ai/inference/go/v1/usage"
     },
     {
       "slug": "hy41-flash",
       "label": "Hy4.1 flash",
       "provider": "openai_compatible",
-      "base_url": "https://REPLACE_WITH_YOUR_BASE_URL/v1",
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
       "api_key_env": "OPENCODE_GO_API_KEY",
       "model_id": "hy4-flash",
       "effort": "high",
       "priority": 1,
-      "brand": "other"
+      "brand": "other",
+      "send_temperature": false,
+      "send_reasoning_effort": true,
+      "usage_url": "https://opencode.ai/inference/go/v1/usage"
     }
   ]
 }

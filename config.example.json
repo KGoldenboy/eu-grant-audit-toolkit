@@ -13,7 +13,9 @@
       "model_id": "gpt-4.1",
       "effort": "high",
       "priority": 0,
-      "brand": "openai"
+      "brand": "openai",
+      "send_temperature": true,
+      "send_reasoning_effort": false
     },
     {
       "slug": "grok-3",
@@ -24,7 +26,9 @@
       "model_id": "grok-3",
       "effort": "high",
       "priority": 1,
-      "brand": "xai"
+      "brand": "xai",
+      "send_temperature": true,
+      "send_reasoning_effort": false
     }
   ]
 }

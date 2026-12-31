@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parent.parent
 FIX = ROOT / "tests" / "fixtures"
 sys.path.insert(0, str(ROOT))
 
+import build_index  # noqa: E402
+import build_queue  # noqa: E402
 import download_raw  # noqa: E402
 import prepare_case  # noqa: E402
 import run_llm  # noqa: E402
@@ -289,6 +291,85 @@ class TestFixturePipeline(unittest.TestCase):
             self.assertEqual((Path(td) / "2022_FTS_dataset_en.csv").read_bytes(), payloads[2])
 
 
+class TestIndexAndSelector(unittest.TestCase):
+    def _raw_with_manifest(self, td):
+        raw = Path(td) / "raw"
+        shutil.copytree(FIX / "raw", raw)
+        files = {}
+        for p in sorted(raw.iterdir()):
+            if p.is_file():
+                files[p.name] = {"bytes": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+        (raw / "manifest.json").write_text(json.dumps({"files": files}, ensure_ascii=False), encoding="utf-8")
+        return raw
+
+    def test_index_equivalence_with_csv_and_manifest_invalidation(self):
+        with tempfile.TemporaryDirectory() as td:
+            raw = self._raw_with_manifest(td)
+            out_csv = Path(td) / "registry_csv.json"
+            r = run_cmd([sys.executable, "extract_facts.py", "999000001", str(out_csv), str(raw)])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = run_cmd([sys.executable, "build_index.py", "--raw-dir", str(raw), "--out", str(raw / "index.db")])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue(build_index.index_is_current(raw))
+            out_idx = Path(td) / "registry_idx.json"
+            r = run_cmd([sys.executable, "extract_facts.py", "999000001", str(out_idx), str(raw)])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            a = json.loads(out_csv.read_text(encoding="utf-8"))
+            b = json.loads(out_idx.read_text(encoding="utf-8"))
+            self.assertEqual(a, b)
+            # manifest modifié -> index obsolète -> repli CSV transparent
+            m = json.loads((raw / "manifest.json").read_text(encoding="utf-8"))
+            m["files"]["fts_help.html"] = {"bytes": 0, "sha256": "stale"}
+            (raw / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+            self.assertFalse(build_index.index_is_current(raw))
+            out_fallback = Path(td) / "registry_fallback.json"
+            r = run_cmd([sys.executable, "extract_facts.py", "999000001", str(out_fallback), str(raw)])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(out_fallback.read_text(encoding="utf-8")), a)
+
+    def test_ranking_key_prefers_traceability_over_extra_citations(self):
+        # plafond min(probative, 2) avant trace_count : 2 citations + 3/3 battent 3 citations + 1/3
+        k_3of3 = select_best.ranking_key({
+            "warning_count": 0, "trace_count": 3, "margin_ok": True,
+            "citations": {"probative_valid": 2, "structured_probative_valid": 2},
+        }, 1)
+        k_1of3 = select_best.ranking_key({
+            "warning_count": 0, "trace_count": 1, "margin_ok": True,
+            "citations": {"probative_valid": 3, "structured_probative_valid": 3},
+        }, 0)
+        self.assertGreater(k_3of3, k_1of3)
+        # à traçabilité égale, la 3e citation départage après le plafond de 2
+        k_2 = select_best.ranking_key({
+            "warning_count": 0, "trace_count": 3, "margin_ok": True,
+            "citations": {"probative_valid": 2, "structured_probative_valid": 2},
+        }, 0)
+        k_3 = select_best.ranking_key({
+            "warning_count": 0, "trace_count": 3, "margin_ok": True,
+            "citations": {"probative_valid": 3, "structured_probative_valid": 3},
+        }, 1)
+        self.assertGreater(k_3, k_2)
+
+    def test_build_queue_all_discovers_final_cases(self):
+        with tempfile.TemporaryDirectory() as td:
+            case_root, case_dir = temp_case(td)
+            env = {"TE_CASES_DIR": str(case_root), "TE_RAW_DIR": str(FIX / "raw")}
+            r = run_cmd([sys.executable, "finalize_case.py", "999000001"], env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            summary = {"case_id": "999000001", "runs": [
+                {"slug": "model-a", "effort": "high", "duration_s": 12.0, "cost": 0.1},
+                {"slug": "model-b", "effort": "high", "duration_s": 30.0, "cost": 0.2},
+            ]}
+            (case_dir / "runs" / "run-summary.json").write_text(json.dumps(summary), encoding="utf-8")
+            out = Path(td) / "queue.md"
+            r = run_cmd([sys.executable, "build_queue.py", "--all", "--cases-dir", str(case_root), "--out", str(out)])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            text = out.read_text(encoding="utf-8")
+            self.assertIn("999000001", text)
+            self.assertIn("0.3000", text)
+            self.assertIn("| 30 |", text)
+            self.assertIn("EDITO_DIFF = non", text)
+
+
 class TestRunLLM(unittest.TestCase):
     def make_env(self, td, model):
         case_root, case_dir = temp_case(td)
@@ -369,6 +450,52 @@ class TestRunLLM(unittest.TestCase):
             self.assertEqual(run["check_calls"], 2)
             self.assertEqual(run["turns"], 2)
 
+
+    def test_run_llm_reasoning_payload_headers_and_retry_accumulation(self):
+        with tempfile.TemporaryDirectory() as td:
+            model = {
+                "slug": "model-a", "label": "Demo Model A", "provider": "openai_compatible",
+                "base_url": "https://llm.example/v1", "api_key_env": "TEST_OPENAI_KEY",
+                "model_id": "kimi-demo", "effort": "high", "priority": 0, "brand": "other",
+                "temperature": 0, "send_temperature": False, "send_reasoning_effort": True,
+                "pricing": {"input": 1.0, "output": 2.0, "cached_input": 0.1},
+            }
+            case_root, case_dir, cfg = self.make_env(td, model)
+            for name in ["TE-999000001__model-a__high.md", "facts-999000001__model-a__high.json"]:
+                (case_dir / "runs" / name).unlink()
+            envelope = json.dumps({"md": fixture_md(), "facts": fixture_facts()})
+            body = json.dumps({
+                "choices": [{"message": {"content": envelope}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50,
+                          "prompt_tokens_details": {"cached_tokens": 40}},
+            }).encode()
+            seen = []
+
+            def fake_urlopen(req, timeout=180):
+                seen.append({
+                    "headers": {k.lower(): v for k, v in req.header_items()},
+                    "body": json.loads(req.data.decode()),
+                })
+                return FakeResp(body)
+
+            with patch.dict(os.environ, {"TE_CASES_DIR": str(case_root), "TEST_OPENAI_KEY": "test-secret"}), \
+                 patch.object(run_llm.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                 patch.object(run_llm, "run_check", side_effect=[(1, "FAIL"), (0, "OK")]):
+                rc = run_llm.main(["999000001", "--config", str(cfg), "--model", "model-a", "--max-corrections", "2"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen), 2)
+            self.assertNotIn("temperature", seen[0]["body"])
+            self.assertEqual(seen[0]["body"]["reasoning_effort"], "high")
+            self.assertEqual(seen[0]["headers"].get("user-agent"), "eu-grant-audit/1.0")
+            self.assertEqual(seen[0]["headers"].get("x-opencode-session"), "audit-999000001-model-a")
+            summary = json.loads((case_dir / "runs" / "run-summary.json").read_text(encoding="utf-8"))
+            run = summary["runs"][0]
+            self.assertEqual(run["tokens"], {"input": 200, "output": 100, "total": 300})
+            self.assertEqual(run["tokens_detail"], {"cached": 80, "reasoning": 0})
+            self.assertEqual(len(run["attempts_detail"]), 2)
+            self.assertEqual(run["attempts"], 2)
+            # 2 tours * (60*1 + 40*0.1 + 50*2) / 1e6 = 328e-6
+            self.assertAlmostEqual(run["cost"], 2 * 164 / 1_000_000, places=10)
 
 if __name__ == "__main__":
     unittest.main()

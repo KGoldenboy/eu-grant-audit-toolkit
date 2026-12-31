@@ -29,16 +29,17 @@ Copiez un preset de `examples/configs/` vers `config.json` et ajustez `models` :
 | `chatgpt-claude.json` | OpenAI + Anthropic `https://api.anthropic.com/v1/messages` |
 | `openrouter.json` | OpenRouter `https://openrouter.ai/api/v1` |
 | `ollama-local.json` | Ollama `http://localhost:11434/v1` (sans clé API) |
-| `opencode-go.json` | Exemple Kimi + Hy4.1 (sans `opencode.db` requis) |
+| `opencode-go.json` | OpenCode Go `https://opencode.ai/inference/go/openai/v1` (URL vérifiée, exemple Kimi + Hy4.1) |
 
-Chaque modèle déclare `slug`, `label`, `provider` (`openai_compatible` ou `anthropic`), `base_url`, `api_key_env`, `model_id`, `effort`, `priority`, `brand` (`openai`/`xai`/`anthropic`/`google`/`deepseek`/`mistral`/`qwen`/`other`). Ajustez `model_id` selon les modèles actifs de chaque fournisseur (les noms évoluent) ; pour un endpoint dont l'URL n'est pas fournie, remplacez le placeholder par votre `base_url`. Tout endpoint compatible OpenAI (LM Studio, vLLM, Mistral, DeepSeek, Gemini via passerelle OpenAI-compatible, etc.) fonctionne avec `provider: "openai_compatible"`.
+Chaque modèle déclare `slug`, `label`, `provider` (`openai_compatible` ou `anthropic`), `base_url`, `api_key_env`, `model_id`, `effort`, `priority`, `brand` (`openai`/`xai`/`anthropic`/`google`/`deepseek`/`mistral`/`qwen`/`other`). Champs optionnels : `send_temperature` (défaut `true`, mettre `false` pour les modèles de raisonnement Kimi/`o*`/`gpt-5*`), `send_reasoning_effort` (défaut `false`, envoie `reasoning_effort: <effort>`), `headers` (en-têtes personnalisés), `pricing` (`input`/`output`/`cached_input`/`cache_write` USD par million de tokens pour estimer `cost`), `usage_url`. **Vérifiez les `model_id` actifs chez chaque fournisseur avant de lancer** (les noms évoluent) ; pour un endpoint dont l'URL n'est pas fournie, remplacez le placeholder par votre `base_url`. Tout endpoint compatible OpenAI (LM Studio, vLLM, Mistral, DeepSeek, Gemini via passerelle OpenAI-compatible, etc.) fonctionne avec `provider: "openai_compatible"`.
 
 `run_llm.py <ID> [--config config.json] [--model slug]` :
 - charge `PROD-PROTOCOL.md`, `consignes-ia.md`, `facts-base.json`, `mission.md`, `sources.txt`, `raw/*.txt` ;
 - demande au modèle une enveloppe JSON `{"md": "...", "facts": {...}}` ;
 - écrit `cases/<ID>/runs/TE-<ID>__<slug>__<effort>.md` et `facts-<ID>__<slug>__<effort>.json` ;
 - exécute `check_format_only.py --allow-suffixed-name` et renvoie les erreurs au modèle (2 tours d'autocorrection max) ;
-- journalise durée, tokens, statut dans `cases/<ID>/runs/run-summary.json`.
+- journalise durée, tokens, coût estimé, tentatives (`attempts_detail`), statut dans `cases/<ID>/runs/run-summary.json` ;
+- lance les modèles configurés en parallèle (`ThreadPoolExecutor(max_workers=2)`) quand aucun `--model` n'est filtré, avec en-têtes `User-Agent: eu-grant-audit/1.0` et `x-opencode-session: audit-<ID>-<slug>`.
 
 ## Mode 100 % manuel (sans clé API)
 
@@ -53,7 +54,9 @@ Sans `config.json`, `select_best.py` découvre automatiquement les runs `TE-<ID>
 ## Scripts
 
 - `download_raw.py` : `GET` officiels `europa.eu` (ZIP CORDIS, aide FTS, CSV FTS annuels) dans `raw/` + `raw/manifest.json` (dates, tailles, SHA-256).
-- `extract_facts.py` : extraction déterministe CORDIS/FTS (`Decimal`).
+- `build_index.py` : construit `raw/index.db` (SQLite local CORDIS + FTS) pour accélérer `extract_facts.py` (~0,26 s au lieu de ~35 s) ; repli transparent sur CSV/ZIP si l'index est absent ou obsolète (`manifest.json` modifié).
+- `extract_facts.py` : extraction déterministe CORDIS/FTS (`Decimal`), via `raw/index.db` si à jour sinon CSV pré-filtré.
+- `build_queue.py` : génère `QUEUE-TO-SUBMIT.md` (`--all` découvre tous les `cases/*/FINAL/TE-*.md`, citations du modèle retenu lues dans `SELECTION.md`, durée murale `max` depuis `run-summary.json`, tri `EDITO_DIFF = non` puis `oui`).
 - `prepare_case.py` : préparation aveugle (`GET /api?case=<ID>` lecture seule, retry 500, `--skip-api-check`, `--refresh-base`, `facts-base.json` compact `< 4 Ko`, sans `registry.json`).
 - `check_te.py` / `check_format_only.py` : contrôle v6 de structure, calculs, légalité, contrat JSON (`≤ 12 288` octets) et citations littérales.
 - `compare.py` : comparateur déterministe de deux runs (`--allow-any-model` conservé).
