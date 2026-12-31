@@ -1121,6 +1121,53 @@ class TestWave3Capabilities(unittest.TestCase):
             }
             self.assertEqual(over, {"101070891"})
 
+    def test_prefinancing_calibration_in_prompts_and_scan(self):
+        import sqlite3
+        from te_audit import scan as te_scan
+        self.assertIn("ERC 60–65 %", run_llm.ASSISTED_SYSTEM_PROMPT)
+        self.assertIn("MSCA 70 %", run_llm.ASSISTED_SYSTEM_PROMPT)
+        self.assertIn("ERC 60–65 %", run_llm.SYSTEM_PROMPT)
+        self.assertIn("MSCA 70 %", run_llm.SYSTEM_PROMPT)
+
+        with tempfile.TemporaryDirectory() as td:
+            raw = Path(td) / "raw"
+            raw.mkdir()
+            db_path = raw / "index.db"
+            con = sqlite3.connect(db_path)
+            con.executescript("""
+                create table cordis_projects(id text primary key, line integer, programme text, data text);
+                create table cordis_orgs(project_id text, org_id text, line integer, data text);
+                create table fts_rows(year integer, line integer, ref text, subject text, project_id text,
+                                      acronym text, a text, b text, consumed text, ab text,
+                                      primary key(year, line));
+                create table fts_id_index(token text, year integer, line integer);
+            """)
+            projects = [
+                ("101044361", 2, "HORIZON", {"status": "SIGNED", "fundingScheme": "HORIZON-ERC", "masterCall": "ERC-2021-COG", "ecMaxContribution": "602003.88", "startDate": "2022-09-01", "endDate": "2026-01-31"}),
+                ("101105640", 3, "HORIZON", {"status": "SIGNED", "fundingScheme": "HORIZON-TMA-MSCA-PF-EF", "masterCall": "HORIZON-MSCA-2022-PF-01", "ecMaxContribution": "143754", "startDate": "2023-09-01", "endDate": "2025-08-31"}),
+                ("101070891", 4, "HORIZON", {"status": "SIGNED", "fundingScheme": "HORIZON-EIC", "masterCall": "HORIZON-EIC-2021-PATHFINDERCHALLENGES-01", "ecMaxContribution": "2951565.88", "startDate": "2022-10-01", "endDate": "2026-09-30"}),
+            ]
+            for pid, ln, prog, pdata in projects:
+                con.execute("insert into cordis_projects values (?,?,?,?)", (pid, ln, prog, json.dumps(pdata)))
+            fts = [
+                (2022, 10, "REF.1", "ERC", "101044361", "UNEQ", "1862332", "0", "1210516", "1862332"),
+                (2023, 11, "REF.2", "MSCA", "101105640", "OMAT", "211755", "0", "148228", "211755"),
+                (2022, 12, "REF.3", "EIC", "101070891", "NEMO", "3406233", "0", "3406233", "3406233"),
+            ]
+            for row in fts:
+                con.execute("insert into fts_rows values (?,?,?,?,?,?,?,?,?,?)", row)
+                con.execute("insert into fts_id_index values (?,?,?)", (row[4], row[0], row[1]))
+            con.commit()
+            con.close()
+            flags = {
+                f["id"]: (f["subtype"], f["severity"])
+                for f in te_scan.scan_index(raw_dir=raw)["flags"]
+                if f["kind"] == "fts_anomaly"
+            }
+            self.assertEqual(flags["101044361"], ("fts_over_ceiling_check_prefinancing", 1))
+            self.assertEqual(flags["101105640"], ("fts_over_ceiling_check_prefinancing", 1))
+            self.assertEqual(flags["101070891"], ("fts_over_ceiling", 3))
+
 
 if __name__ == "__main__":
     unittest.main()

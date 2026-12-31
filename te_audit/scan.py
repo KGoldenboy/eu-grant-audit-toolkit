@@ -17,6 +17,7 @@ STOPWORDS = {
     "system", "systems", "platform", "network", "study", "pilot", "action",
 }
 WORD_RE = re.compile(r"[a-z0-9]{3,}")
+ERC_MSCA_RE = re.compile(r"(?<![A-Z0-9])(?:ERC|MSCA)(?![A-Z0-9])")
 UK_CH_CODES = {"UK", "GB", "CH"}
 
 
@@ -192,15 +193,33 @@ def scan_index(raw_dir=None, programme="all", limit=None, max_org_projects=200, 
                     "severity": 3,
                 })
             if fts_info["consumed"] is not None and cap is not None and cap > 0 and (fts_info["consumed"] - cap) >= Decimal("1.00"):
-                flags.append({
-                    "id": pid,
-                    "kind": "fts_anomaly",
-                    "subtype": "fts_over_ceiling",
-                    "programme": prog,
-                    "cap": cap_f,
-                    "fts_consumed": float(fts_info["consumed"]),
-                    "severity": 3,
-                })
+                scheme_blob = f"{p.get('fundingScheme', '')} {p.get('masterCall', '')}".upper()
+                is_erc_msca = bool(ERC_MSCA_RE.search(scheme_blob))
+                end_iso = str(p.get("endDate") or "")[:10]
+                is_ended = str(p.get("status") or "").upper() in ("CLOSED", "TERMINATED") or bool(
+                    end_iso and end_iso <= date.today().isoformat()
+                )
+                if is_erc_msca and is_ended:
+                    flags.append({
+                        "id": pid,
+                        "kind": "fts_anomaly",
+                        "subtype": "fts_over_ceiling_check_prefinancing",
+                        "programme": prog,
+                        "funding_scheme": p.get("fundingScheme"),
+                        "cap": cap_f,
+                        "fts_consumed": float(fts_info["consumed"]),
+                        "severity": 1,
+                    })
+                else:
+                    flags.append({
+                        "id": pid,
+                        "kind": "fts_anomaly",
+                        "subtype": "fts_over_ceiling",
+                        "programme": prog,
+                        "cap": cap_f,
+                        "fts_consumed": float(fts_info["consumed"]),
+                        "severity": 3,
+                    })
 
     # 4: overlap (>= 2 shared PICs, overlapping dates, title token similarity >= min_title_jaccard)
     pair_pics = defaultdict(set)

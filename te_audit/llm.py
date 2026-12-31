@@ -39,6 +39,7 @@ Python assemble automatiquement l'en-tête, les 8 lignes CORDIS, les 4 lignes FT
 
 Règles non négociables :
 - Cadre non accusatoire (aucun terme accusatoire hors citations verbatim entre guillemets).
+- Un Paiements FTS > Plafond UE sur un projet clos/résilié ou arrivé à échéance (notamment ERC 60–65 % ou MSCA 70 %) peut correspondre à un préfinancement initial non apuré dans FTS : ne choisis pas "Signaler une anomalie" sur ce seul écart, préfère "Analyse simple".
 - Aucune donnée personnelle (aucun e-mail, téléphone ni nom de particulier).
 - Chaque quote de qualitative_claims doit exister mot pour mot dans la source [1] ou [3] indiquée ET être reprise littéralement dans analyse_financement, objectifs_resultats ou pertinence_limites.
 - Pas de gras (**), pas de puces (-, *, •), pas de HTML, pas de tableau Markdown, pas de bloc de code.
@@ -62,6 +63,7 @@ Règles non négociables :
 - Aucune invention de lien, date, chiffre, version ou citation.
 - Recopie exactement tous les champs cordis et fts depuis facts-base.json (ne pas arrondir ni renommer sum_net_ec_contribution / gap ; fts.files en noms de fichiers seuls).
 - Si FTS est Indéterminé, explique la limite (conflicts_detail, incomplete_refs, rejected_rows) sans jamais mettre zéro par défaut.
+- Un Paiements FTS > Plafond UE sur un projet clos/résilié ou arrivé à échéance (notamment ERC 60–65 % ou MSCA 70 %) peut correspondre à un préfinancement initial non apuré dans FTS : ne choisis pas "Signaler une anomalie" sur ce seul écart, préfère "Analyse simple".
 - Résultat du calcul : "Calcul reproduit" dès que plafond - somme nette CORDIS est reproduit, même si FTS est Indéterminé.
 - Pour TERMINATED : écris "Annulation" si résiliation <= début, sinon "Arrêt en cours de projet".
 - Traçabilité obligatoire : cite explicitement project.csv avec son numéro de ligne, organization.csv avec sa plage de lignes, et la plage de lignes FTS dans ## Financement et calcul.
