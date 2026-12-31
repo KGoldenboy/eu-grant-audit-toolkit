@@ -16,6 +16,11 @@
       "brand": "other",
       "send_temperature": false,
       "send_reasoning_effort": true,
+      "pricing": {
+        "input": 0.07,
+        "output": 0.281,
+        "cached_input": 0.003
+      },
       "usage_url": "https://opencode.ai/inference/go/v1/usage"
     },
     {

@@ -963,6 +963,62 @@ class TestWave3Capabilities(unittest.TestCase):
             meta_err = te_data.fetch_cordis_xml_meta("999000001", td, fetch_fn=fail_fn)
             self.assertEqual(meta_err, {})
 
+    def test_provider_list_cost_allowance_usage_url_and_dynamic_sources(self):
+        from te_audit import data as te_data
+        with tempfile.TemporaryDirectory() as td:
+            model = {
+                "slug": "model-a", "label": "Demo Model A", "provider": "openai_compatible",
+                "base_url": "https://llm.example/v1", "api_key_env": "TEST_KEY",
+                "model_id": "demo-a", "effort": "high", "priority": 0, "brand": "openai",
+                "pricing": {"input": 10.0, "output": 20.0},
+                "usage_url": "https://llm.example/v1/usage",
+            }
+            case_root, case_dir = temp_case(td)
+            cfg = Path(td) / "config.json"
+            cfg.write_text(json.dumps({"contributor": {"github_handle": "real-user"}, "models": [model]}), encoding="utf-8")
+            envelope = json.dumps({"md": fixture_md(), "facts": fixture_facts()})
+            body = json.dumps({
+                "choices": [{"message": {"content": envelope}}],
+                "usage": {
+                    "prompt_tokens": 1000, "completion_tokens": 500,
+                    "opencode": {"list_cost": 0.0042, "allowance": 12.34},
+                },
+            }).encode()
+            with patch.dict(os.environ, {"TE_CASES_DIR": str(case_root), "TEST_KEY": "secret"}), \
+                 patch.object(run_llm.urllib.request, "urlopen", return_value=FakeResp(body)):
+                rc = run_llm.main(["999000001", "--config", str(cfg), "--model", "model-a", "--mode", "raw"])
+            self.assertEqual(rc, 0)
+            summary = json.loads((case_dir / "runs" / "run-summary.json").read_text(encoding="utf-8"))
+            run = summary["runs"][0]
+            self.assertAlmostEqual(run["cost"], 0.0042, places=8)
+            self.assertEqual(run["allowance"], 12.34)
+
+            # usage_url gauge before/after in batch_main + silent fallback on error
+            usage_payload = json.dumps({"allowance": 10.0, "used": 1.25}).encode()
+            buf = io.StringIO()
+            with patch.object(run_llm.urllib.request, "urlopen", side_effect=[FakeResp(usage_payload), FakeResp(usage_payload)]), \
+                 patch.object(run_llm, "run_batch", return_value={"done": 1, "skipped": 0, "needs_review": 0, "failed": 0, "stopped_budget": 0, "total_cost_usd": 0.0}), \
+                 redirect_stdout(buf):
+                rc_b = run_llm.batch_main(["--ids", "999000001", "--config", str(cfg)])
+            self.assertEqual(rc_b, 0)
+            self.assertIn("USAGE (avant): allowance=10.0, used=1.25", buf.getvalue())
+            self.assertIn("USAGE (après): allowance=10.0, used=1.25", buf.getvalue())
+
+            with patch.object(run_llm.urllib.request, "urlopen", side_effect=RuntimeError("down")):
+                self.assertIsNone(run_llm.fetch_usage_gauge({"models": [model]}))
+
+            # write_sources dynamic programme URL (H2020)
+            sdir = Path(td) / "h2020_case"
+            sdir.mkdir()
+            pages = {
+                "fr": {"url": "https://cordis.europa.eu/project/id/200000001/fr", "status": 200, "html": sdir / "a.html", "txt": sdir / "a.txt", "bytes": 10},
+                "reporting": {"url": "https://cordis.europa.eu/project/id/200000001/reporting", "status": 200, "html": sdir / "b.html", "txt": sdir / "b.txt", "bytes": 10},
+            }
+            te_data.write_sources(sdir, "200000001", {"kind": "unknown"}, pages, "2026-12-31", programme="H2020")
+            stxt = (sdir / "sources.txt").read_text(encoding="utf-8")
+            self.assertIn("cordis-h2020projects-csv.zip", stxt)
+            self.assertNotIn("cordis-HORIZONprojects-csv.zip", stxt)
+
 
 if __name__ == "__main__":
     unittest.main()

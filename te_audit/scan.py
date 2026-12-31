@@ -44,7 +44,9 @@ def _fts_summary_by_project(con):
     refs_by_pid = defaultdict(lambda: defaultdict(list))
     cur = con.execute(
         "select i.token, r.year, r.ref, r.a, r.b, r.consumed "
-        "from fts_id_index i join fts_rows r on r.year=i.year and r.line=i.line"
+        "from fts_id_index i "
+        "join cordis_projects p on p.id = i.token "
+        "join fts_rows r on r.year=i.year and r.line=i.line"
     )
     for token, year, ref, a_raw, b_raw, consumed_raw in cur:
         ref_key = (ref or "").strip()

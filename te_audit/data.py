@@ -1077,13 +1077,14 @@ def write_facts_base(case_id, case_dir, audit_flag, sources_meta=None, programme
     return out
 
 
-def write_sources(case_dir, case_id, audit_flag, pages, today, xml_meta=None):
+def write_sources(case_dir, case_id, audit_flag, pages, today, xml_meta=None, programme="HORIZON"):
     def page_block(ref, page):
         return [
             f"[{ref}] {page['url']}",
             f"    statut HTTP {page['status']} · copie locale : cases/{case_id}/raw/{page['html'].name} ({page['bytes']} octets) · version texte nettoyée : cases/{case_id}/raw/{page['txt'].name}",
         ]
 
+    zname, zurl = PROGRAMME_ZIPS[_normalize_programme(programme, default="HORIZON")]
     lines = [f"URLs des pièces primaires (consultées le {today}) :"]
     if xml_meta and xml_meta.get("content_update_date"):
         lines.append(f"Date de mise à jour CORDIS officielle (XML ?format=xml) : {xml_meta['content_update_date']}")
@@ -1097,8 +1098,8 @@ def write_sources(case_dir, case_id, audit_flag, pages, today, xml_meta=None):
             lines.append(f"    (page reporting locale : cases/{case_id}/raw/{rep['html'].name}, {rep['bytes']} octets, non retenue comme ligne Sources)")
     else:
         lines += page_block(3, pages["reporting"])
-    lines.append(f"Archive CORDIS : {CORDIS_ZIP_URL}")
-    lines.append("    copie locale : raw/cordis-HORIZONprojects-csv.zip (project.csv, organization.csv)")
+    lines.append(f"Archive CORDIS : {zurl}")
+    lines.append(f"    copie locale : raw/{zname} (project.csv, organization.csv)")
     lines.append(f"Contexte du site : cases/{case_id}/audit_flag.json (kind={audit_flag.get('kind', 'unknown')}).")
     (Path(case_dir) / "sources.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1170,17 +1171,19 @@ def prepare_main(argv=None, fetch_fn=None, sleep_fn=None):
         return 1
 
     xml_meta = {} if args.skip_xml else fetch_cordis_xml_meta(case_id, raw_dir, fetch_fn=fetch_fn)
-    write_sources(case_dir, case_id, audit_flag, pages, today, xml_meta=xml_meta)
+    try:
+        base_path = write_facts_base(case_id, case_dir, audit_flag, sources_meta=xml_meta, programme=args.programme)
+        base_data = json.loads(base_path.read_text(encoding="utf-8"))
+        detected_prog = (base_data.get("cordis") or {}).get("programme") or (args.programme or "HORIZON")
+    except Exception as exc:
+        print(f"FAIL: facts-base.json impossible: {exc}")
+        return 1
+    write_sources(case_dir, case_id, audit_flag, pages, today, xml_meta=xml_meta, programme=detected_prog)
     mission = MISSION_TEMPLATE.replace("{ID}", case_id)
     if audit_flag.get("kind") == "overlap" and audit_flag.get("other"):
         other = str(audit_flag["other"])
         mission += f"Contexte overlap : projet appairé {other} · https://cordis.europa.eu/project/id/{other}/fr\n"
     (case_dir / "mission.md").write_text(mission, encoding="utf-8")
-    try:
-        write_facts_base(case_id, case_dir, audit_flag, sources_meta=xml_meta, programme=args.programme)
-    except Exception as exc:
-        print(f"FAIL: facts-base.json impossible: {exc}")
-        return 1
     print(f"OK: dossier préparé {case_dir} (raw, runs, FINAL, mission.md, audit_flag.json, sources.txt, facts-base.json)")
     print("Aucun registry.json généré : lancer les runs aveugles (python3 te.py run <ID>) puis python3 te.py finalize <ID>")
     return 0

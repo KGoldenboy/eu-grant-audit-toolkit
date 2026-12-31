@@ -251,6 +251,25 @@ def estimate_cost(model, usage):
     return (max(0, ti - cr) * pin + cr * pcached + to * pout + cw * pcwrite) / 1_000_000
 
 
+def _extract_provider_meta(resp, usage):
+    """Extrait usage.opencode.list_cost et allowance si fournis par l'endpoint."""
+    oc_u = usage.get("opencode") if isinstance(usage.get("opencode"), dict) else {}
+    oc_r = resp.get("opencode") if isinstance(resp.get("opencode"), dict) else {}
+    raw_cost = oc_u.get("list_cost")
+    if raw_cost is None:
+        raw_cost = oc_r.get("list_cost")
+    list_cost = None
+    if raw_cost is not None:
+        try:
+            list_cost = float(raw_cost)
+        except (TypeError, ValueError):
+            list_cost = None
+    allowance = oc_u.get("allowance")
+    if allowance is None:
+        allowance = oc_r.get("allowance")
+    return list_cost, allowance
+
+
 def call_model(model, system, messages, timeout=DEFAULT_TIMEOUT, session=None):
     provider = str(model.get("provider") or "openai_compatible")
     base = str(model.get("base_url") or "").rstrip("/")
@@ -275,6 +294,7 @@ def call_model(model, system, messages, timeout=DEFAULT_TIMEOUT, session=None):
         usage = resp.get("usage") or {}
         tin = int(usage.get("input_tokens") or 0)
         tout = int(usage.get("output_tokens") or 0)
+        list_cost, allowance = _extract_provider_meta(resp, usage)
         return {
             "text": _content_text(resp.get("content", "")),
             "usage": {
@@ -282,6 +302,8 @@ def call_model(model, system, messages, timeout=DEFAULT_TIMEOUT, session=None):
                 "cached": int(usage.get("cache_read_input_tokens") or 0),
                 "cache_write": int(usage.get("cache_creation_input_tokens") or 0),
                 "reasoning": 0,
+                "list_cost": list_cost,
+                "allowance": allowance,
             },
         }
     url = base if base.endswith("/chat/completions") else base + "/chat/completions"
@@ -304,6 +326,7 @@ def call_model(model, system, messages, timeout=DEFAULT_TIMEOUT, session=None):
     tout = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
     ptd = usage.get("prompt_tokens_details") or {}
     ctd = usage.get("completion_tokens_details") or {}
+    list_cost, allowance = _extract_provider_meta(resp, usage)
     return {
         "text": text,
         "usage": {
@@ -311,6 +334,8 @@ def call_model(model, system, messages, timeout=DEFAULT_TIMEOUT, session=None):
             "cached": int(ptd.get("cached_tokens") or usage.get("cached_tokens") or 0),
             "cache_write": int(usage.get("cache_creation_input_tokens") or 0),
             "reasoning": int(ctd.get("reasoning_tokens") or 0),
+            "list_cost": list_cost,
+            "allowance": allowance,
         },
     }
 
@@ -355,6 +380,7 @@ def run_for_model(case_id, case_dir, model, max_corrections=2, mode="assisted"):
     tokens_in = tokens_out = tokens_cached = tokens_reasoning = 0
     total_cost = 0.0
     has_cost = False
+    last_allowance = None
     attempts_detail = []
     turns = check_calls = 0
     status, error = "failed", None
@@ -393,11 +419,17 @@ def run_for_model(case_id, case_dir, model, max_corrections=2, mode="assisted"):
             tokens_out += a_out
             tokens_cached += a_cached
             tokens_reasoning += a_reasoning
-            cost = estimate_cost(model, u)
+            provider_cost = u.get("list_cost")
+            if provider_cost is not None:
+                cost = float(provider_cost)
+            else:
+                cost = estimate_cost(model, u)
             if cost is not None:
                 a_cost = cost
                 total_cost += cost
                 has_cost = True
+            if u.get("allowance") is not None:
+                last_allowance = u["allowance"]
             text = resp["text"]
             try:
                 if mode == "assisted":
@@ -464,6 +496,8 @@ def run_for_model(case_id, case_dir, model, max_corrections=2, mode="assisted"):
         "turns": turns, "check_calls": check_calls, "status": status, "error": error,
         "files": [md_path.name, facts_path.name] if md_path.exists() else [],
     }
+    if last_allowance is not None:
+        entry["allowance"] = last_allowance
     update_summary(case_dir, case_id, entry)
     print(f"{slug} [{mode}]: {status} — {entry['duration_s']}s, tokens={tokens_in}/{tokens_out}, tours={turns}, check={check_calls}")
     if error and status != "succeeded":
@@ -607,6 +641,36 @@ def run_batch(ids, *, config=None, mode="assisted", workers=2, max_cost_usd=None
     return stats
 
 
+def fetch_usage_gauge(cfg, timeout=15):
+    """Interroge GET usage_url du premier modèle configuré qui le déclare (échec silencieux)."""
+    for m in models_from_config(cfg):
+        url = str(m.get("usage_url") or "").strip()
+        if not url:
+            continue
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        key_env = str(m.get("api_key_env") or "").strip()
+        key = os.environ.get(key_env, "") if key_env else ""
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        try:
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {"raw": data}
+        except Exception:
+            return None
+    return None
+
+
+def format_usage_gauge(data):
+    if not isinstance(data, dict):
+        return ""
+    keys = [k for k in ("allowance", "remaining", "used", "limit", "list_cost", "balance") if k in data]
+    if keys:
+        return ", ".join(f"{k}={data[k]}" for k in keys)
+    return json.dumps(data, ensure_ascii=False)[:180]
+
+
 def batch_main(argv=None):
     ap = argparse.ArgumentParser(description="Exécution par lot résiliente (reprise + plafond budgétaire).")
     ap.add_argument("--ids", nargs="+", default=None)
@@ -625,11 +689,21 @@ def batch_main(argv=None):
     if not ids:
         print("FAIL: aucun ID fourni (--ids, --ids-file ou --from-scan)")
         return 1
+    cfg = load_config(args.config) if args.config else load_config(os.environ.get("TE_CONFIG"))
+    has_usage_url = any(str(m.get("usage_url") or "").strip() for m in models_from_config(cfg))
+    if has_usage_url:
+        before = fetch_usage_gauge(cfg)
+        if before is not None:
+            print(f"USAGE (avant): {format_usage_gauge(before)}")
     stats = run_batch(
         ids, config=args.config, mode=args.mode, workers=args.workers,
         max_cost_usd=args.max_cost_usd, skip_api_check=args.skip_api_check,
         force=args.force, max_corrections=args.max_corrections,
     )
+    if has_usage_url:
+        after = fetch_usage_gauge(cfg)
+        if after is not None:
+            print(f"USAGE (après): {format_usage_gauge(after)}")
     print(
         f"BATCH: done={stats['done']} skipped={stats['skipped']} needs_review={stats['needs_review']} "
         f"failed={stats['failed']} stopped_budget={stats['stopped_budget']} total_cost_usd={stats['total_cost_usd']:.6f}"
