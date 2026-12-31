@@ -444,10 +444,13 @@ def build_scorecard(case_id, run, config=None, allow_placeholder=False):
     if github_handle in PLACEHOLDER_HANDLES and not allow_placeholder:
         raise ValueError("contributor.github_handle vaut encore 'your-github-handle' : configurez config.json (ou utilisez --allow-placeholder pour un test)")
 
+    prog_raw = str(cordis_reg.get("programme") or cordis_facts.get("programme") or "HORIZON").upper()
+    programme = prog_raw if prog_raw in ("HORIZON", "H2020", "FP7", "FP6", "FP5", "FTS", "KOHESIO", "ECA_TRANSPORT") else "HORIZON"
+
     data = {
         "schema_version": "1.0",
         "grant_id": case_id,
-        "programme": "HORIZON",
+        "programme": programme,
         "snapshot_date": snapshot_date,
         "submitted_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "contributor": {"github_handle": github_handle, "submission_method": "manual_pr"},

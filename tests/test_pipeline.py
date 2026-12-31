@@ -401,7 +401,7 @@ class TestRunLLM(unittest.TestCase):
 
             with patch.dict(os.environ, {"TE_CASES_DIR": str(case_root), "TEST_OPENAI_KEY": "test-secret"}), \
                  patch.object(run_llm.urllib.request, "urlopen", side_effect=fake_urlopen):
-                rc = run_llm.main(["999000001", "--config", str(cfg), "--model", "model-a"])
+                rc = run_llm.main(["999000001", "--config", str(cfg), "--model", "model-a", "--mode", "raw"])
             self.assertEqual(rc, 0)
             self.assertEqual(seen["url"], "https://llm.example/v1/chat/completions")
             self.assertEqual(seen["auth"], "Bearer test-secret")
@@ -441,7 +441,7 @@ class TestRunLLM(unittest.TestCase):
             with patch.dict(os.environ, {"TE_CASES_DIR": str(case_root), "TEST_ANTHROPIC_KEY": "test-anthro"}), \
                  patch.object(run_llm.urllib.request, "urlopen", side_effect=fake_urlopen), \
                  patch.object(run_llm, "run_check", side_effect=[(1, "FAIL\n - erreur test"), (0, "OK")]) as rc_mock:
-                rc = run_llm.main(["999000001", "--config", str(cfg), "--model", "model-a", "--max-corrections", "2"])
+                rc = run_llm.main(["999000001", "--config", str(cfg), "--model", "model-a", "--max-corrections", "2", "--mode", "raw"])
             self.assertEqual(rc, 0)
             self.assertEqual(seen["url"], "https://api.anthropic.com/v1/messages")
             self.assertEqual(seen["key"], "test-anthro")
@@ -485,7 +485,7 @@ class TestRunLLM(unittest.TestCase):
             with patch.dict(os.environ, {"TE_CASES_DIR": str(case_root), "TEST_OPENAI_KEY": "test-secret"}), \
                  patch.object(run_llm.urllib.request, "urlopen", side_effect=fake_urlopen), \
                  patch.object(run_llm, "run_check", side_effect=[(1, "FAIL"), (0, "OK")]):
-                rc = run_llm.main(["999000001", "--config", str(cfg), "--model", "model-a", "--max-corrections", "2"])
+                rc = run_llm.main(["999000001", "--config", str(cfg), "--model", "model-a", "--max-corrections", "2", "--mode", "raw"])
             self.assertEqual(rc, 0)
             self.assertEqual(len(seen), 2)
             self.assertNotIn("temperature", seen[0]["body"])
@@ -758,6 +758,211 @@ class TestWave2UnifiedCLI(unittest.TestCase):
             r = run_cmd([sys.executable, "te.py", "scorecard", "999000001", "model-a", "--config", str(cfg)], env=env)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertTrue((case_dir / "scorecard-model-a.json").exists())
+
+
+class TestWave3Capabilities(unittest.TestCase):
+    def _make_zip(self, path, projects, orgs):
+        import zipfile as zf
+        proj_header = "id;acronym;status;startDate;endDate;terminationDate;totalCost;ecMaxContribution;ecSignatureDate;title;frameworkProgramme\n"
+        org_header = "projectID;organisationID;name;role;endOfParticipation;ecContribution;netEcContribution;totalCost;country\n"
+        with zf.ZipFile(path, "w") as z:
+            z.writestr("project.csv", proj_header + "".join(projects))
+            z.writestr("organization.csv", org_header + "".join(orgs))
+
+    def test_assisted_mode_renders_deterministic_report(self):
+        with tempfile.TemporaryDirectory() as td:
+            model = {
+                "slug": "model-a", "label": "Demo Model A", "provider": "openai_compatible",
+                "base_url": "https://llm.example/v1", "api_key_env": "TEST_KEY",
+                "model_id": "demo-a", "effort": "high", "priority": 0, "brand": "openai",
+            }
+            case_root, case_dir = temp_case(td)
+            cfg = Path(td) / "config.json"
+            cfg.write_text(json.dumps({"contributor": {"github_handle": "real-user"}, "models": [model]}), encoding="utf-8")
+            for name in ["TE-999000001__model-a__high.md", "facts-999000001__model-a__high.json"]:
+                (case_dir / "runs" / name).unlink()
+            analysis = json.dumps({
+                "verdict": {
+                    "Constat": "Analyse simple",
+                    "Résultat du calcul": "Calcul reproduit",
+                    "Signalement associé": "Aucun",
+                    "Pertinence": "Intérêt documenté",
+                },
+                "confidence": "moyenne",
+                "sources_versions": {"[1]": "2026-01-15", "[2]": "2026", "[3]": "2026-01-15"},
+                "qualitative_claims": [
+                    {"ref": "[1]", "quote": "Projet clôturé le 30 Juin 2024"},
+                    {"ref": "[3]", "quote": "arrêtés de manière anticipée"},
+                ],
+                "conclusion": "Le calcul CORDIS est reproduit et la résiliation est documentée. Aucune irrégularité n'est établie.",
+                "analyse_financement": "La fiche [1] indique « Projet clôturé le 30 Juin 2024 ».",
+                "objectifs_resultats": "Le reporting [3] mentionne des travaux « arrêtés de manière anticipée ».",
+                "pertinence_limites": "Les pièces publiques restent partielles et une résiliation ne prouve ni faute ni perte.",
+                "limitations": ["Données FTS limitées à 2022 dans la fixture."],
+            })
+            body = json.dumps({"choices": [{"message": {"content": analysis}}], "usage": {"prompt_tokens": 50, "completion_tokens": 30}}).encode()
+            with patch.dict(os.environ, {"TE_CASES_DIR": str(case_root), "TEST_KEY": "secret"}), \
+                 patch.object(run_llm.urllib.request, "urlopen", return_value=FakeResp(body)):
+                rc = run_llm.main(["999000001", "--config", str(cfg), "--model", "model-a"])
+            self.assertEqual(rc, 0)
+            md_text = (case_dir / "runs" / "TE-999000001__model-a__high.md").read_text(encoding="utf-8")
+            self.assertIn("project.csv ligne 2", md_text)
+            self.assertIn("organization.csv lignes 2 à 3", md_text)
+            self.assertIn("Arrêt en cours de projet", md_text)
+            self.assertIn("2026-01-15", md_text)
+            summary = json.loads((case_dir / "runs" / "run-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["runs"][0]["mode"], "assisted")
+
+    def test_batch_resume_and_budget_cap(self):
+        with tempfile.TemporaryDirectory() as td:
+            croot = Path(td) / "cases"
+            # 111111111 already finalized -> skipped
+            fdir = croot / "111111111" / "FINAL"
+            fdir.mkdir(parents=True)
+            (fdir / "TE-111111111.md").write_text("done", encoding="utf-8")
+            called = []
+
+            def fake_audit(cid):
+                called.append(cid)
+                rdir = croot / cid / "runs"
+                rdir.mkdir(parents=True, exist_ok=True)
+                (rdir / "run-summary.json").write_text(
+                    json.dumps({"case_id": cid, "runs": [{"cost": 0.75}]}), encoding="utf-8"
+                )
+                return 0
+
+            with patch.dict(os.environ, {"TE_CASES_DIR": str(croot)}):
+                stats = run_llm.run_batch(
+                    ["111111111", "222222222", "333333333"],
+                    max_cost_usd=0.50,
+                    workers=2,
+                    audit_fn=fake_audit,
+                )
+            self.assertEqual(called, ["222222222"])
+            self.assertEqual(stats["skipped"], 1)
+            self.assertEqual(stats["done"], 1)
+            self.assertEqual(stats["stopped_budget"], 1)
+            self.assertAlmostEqual(stats["total_cost_usd"], 0.75, places=6)
+
+    def test_scan_radar_all_four_classes_and_h2020_support(self):
+        from te_audit import data as te_data, export as te_export, scan as te_scan
+        with tempfile.TemporaryDirectory() as td:
+            raw = Path(td) / "raw"
+            raw.mkdir()
+            # HORIZON projects: UK/CH gap, unexplained gap, terminated w/ consumed, overlap pair
+            h_projs = [
+                "100000001;UKGAP;SIGNED;2023-01-01;2026-12-31;;1000000;1000000;2022-12-01;Clean Grid Energy;HORIZON\n",
+                "100000002;BADGAP;SIGNED;2023-01-01;2026-12-31;;1000000;1000000;2022-12-01;Quantum Radar Alpha;HORIZON\n",
+                "100000003;TERM1;TERMINATED;2023-01-01;2026-12-31;2022-12-15;500000;500000;2022-11-01;Early Cancel Test;HORIZON\n",
+                "100000004;OVLA;SIGNED;2023-01-01;2025-12-31;;800000;800000;2022-10-01;Solar Battery Storage Grid;HORIZON\n",
+                "100000005;OVLB;SIGNED;2023-06-01;2026-06-30;;800000;800000;2023-01-01;Solar Battery Storage Network;HORIZON\n",
+            ]
+            h_orgs = [
+                "100000001;901;EU Coord;coordinator;false;800000;800000;800000;FR\n",
+                "100000001;902;UK Assoc;associatedPartner;false;0;0;200000;UK\n",
+                "100000002;903;DE Coord;coordinator;false;700000;700000;1000000;DE\n",
+                "100000003;904;IT Coord;coordinator;false;500000;500000;500000;IT\n",
+                "100000004;910;Shared Org A;coordinator;false;400000;400000;400000;FR\n",
+                "100000004;911;Shared Org B;participant;false;400000;400000;400000;DE\n",
+                "100000005;910;Shared Org A;coordinator;false;400000;400000;400000;FR\n",
+                "100000005;911;Shared Org B;participant;false;400000;400000;400000;DE\n",
+            ]
+            self._make_zip(raw / "cordis-HORIZONprojects-csv.zip", h_projs, h_orgs)
+            # H2020 project
+            h2020_projs = [
+                "200000001;H20X;CLOSED;2018-01-01;2021-12-31;;400000;400000;2017-11-01;Legacy Climate Model;H2020\n",
+            ]
+            h2020_orgs = [
+                "200000001;920;H2020 Coord;coordinator;false;400000;400000;400000;ES\n",
+            ]
+            self._make_zip(raw / "cordis-h2020projects-csv.zip", h2020_projs, h2020_orgs)
+            # FTS CSV with conflict on 100000002 and over-ceiling/positive consumed on 100000003
+            fts_header = (
+                "Reference (Budget),Commitment contracted amount (EUR) (A),"
+                "Additional/Reduced amount (EUR) (B),Commitment total amount (EUR) (A+B),"
+                "Commitment consumed amount (EUR),Subject of grant or contract,"
+                "Project ID,Project Acronym\n"
+            )
+            (raw / "2022_FTS_dataset_en.csv").write_text(
+                fts_header
+                + "REF.C1,500000,0,500000,100000,Conflict test,100000002,BADGAP\n"
+                + "REF.T1,500000,0,500000,600000,Over ceiling term,100000003,TERM1\n",
+                encoding="utf-8",
+            )
+            (raw / "2023_FTS_dataset_en.csv").write_text(
+                fts_header
+                + "REF.C1,500000,10000,510000,100000,Conflict test,100000002,BADGAP\n",
+                encoding="utf-8",
+            )
+            files = {
+                p.name: {"bytes": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                for p in sorted(raw.iterdir()) if p.is_file()
+            }
+            (raw / "manifest.json").write_text(json.dumps({"files": files}), encoding="utf-8")
+
+            te_data.build_index(raw_dir=raw, out=raw / "index.db", programme="all")
+            res = te_scan.scan_index(raw_dir=raw, programme="all")
+            flags = res["flags"]
+            gaps = {f["id"]: f["subtype"] for f in flags if f["kind"] == "allocation_gap"}
+            self.assertEqual(gaps.get("100000001"), "uk_ch_associated_partner")
+            self.assertEqual(gaps.get("100000002"), "unexplained_allocation_gap")
+            terms = [f for f in flags if f["kind"] == "terminated" and f["id"] == "100000003"]
+            self.assertEqual(len(terms), 1)
+            self.assertEqual(terms[0]["termination_kind"], "Annulation")
+            self.assertTrue(terms[0]["fts_consumed_positive"])
+            anoms = {(f["id"], f["subtype"]) for f in flags if f["kind"] == "fts_anomaly"}
+            self.assertIn(("100000002", "fts_conflict"), anoms)
+            self.assertIn(("100000003", "fts_over_ceiling"), anoms)
+            overlaps = [(f["id"], f["other"]) for f in flags if f["kind"] == "overlap"]
+            self.assertIn(("100000004", "100000005"), overlaps)
+
+            # H2020 extraction + dynamic scorecard programme
+            reg_h2020 = te_data.extract_facts("200000001", raw_dir=raw, programme="h2020")
+            self.assertEqual(reg_h2020["cordis"]["programme"], "H2020")
+            self.assertIn("cordis-h2020projects-csv.zip", reg_h2020["sources"]["cordis_zip"])
+            case_root = Path(td) / "cases"
+            cdir = case_root / "200000001"
+            (cdir / "runs").mkdir(parents=True)
+            (cdir / "registry.json").write_text(json.dumps(reg_h2020), encoding="utf-8")
+            md_h2020 = (
+                "# 200000001 — Legacy Climate Model\n\n"
+                "- Date de vérification — 2026-12-31\n- Modèle — Demo\n- Constat — Analyse simple\n"
+                "- Résultat du calcul — Calcul reproduit\n- Signalement associé — Aucun\n- Pertinence — Intérêt documenté\n\n"
+                "## Conclusion\nCalcul CORDIS reproduit avec confiance élevée sur données officielles clôturées.\n\n"
+                "## Financement et calcul\nPlafond UE: 400000\n\n## Sources\n[1] https://cordis.europa.eu/project/id/200000001/fr\n"
+            )
+            (cdir / "runs" / "TE-200000001__demo__high.md").write_text(md_h2020, encoding="utf-8")
+            (cdir / "runs" / "facts-200000001__demo__high.json").write_text(json.dumps({
+                "id": "200000001", "model": "Demo",
+                "verdict": {"Constat": "Analyse simple", "Résultat du calcul": "Calcul reproduit", "Signalement associé": "Aucun", "Pertinence": "Intérêt documenté"},
+                "cordis": reg_h2020["cordis"], "fts": reg_h2020["fts"],
+                "sources_consulted": [{"ref": "[1]", "url": "https://cordis.europa.eu/project/id/200000001/fr", "date": "2026-12-31", "nature": "CORDIS"}],
+                "limitations": ["Aucune donnée FTS trouvée dans la fenêtre."],
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"TE_CASES_DIR": str(case_root)}):
+                sc, _, _ = te_export.build_scorecard("200000001", "demo", {"contributor": {"github_handle": "real-user"}})
+            self.assertEqual(sc["programme"], "H2020")
+
+    def test_cordis_xml_metadata_parse_and_silent_fallback(self):
+        from te_audit import data as te_data
+        sample_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<project xmlns="http://cordis.europa.eu">'
+            b'<rcn>240123</rcn>'
+            b'<contentUpdateDate>2025-11-18T14:22:00</contentUpdateDate>'
+            b'</project>'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            meta = te_data.fetch_cordis_xml_meta("999000001", td, fetch_fn=lambda url, timeout=30: (200, sample_xml))
+            self.assertEqual(meta["content_update_date"], "2025-11-18")
+            self.assertEqual(meta["rcn"], "240123")
+            self.assertTrue((Path(td) / "cordis_999000001.xml").exists())
+            # Silent fallback on HTTP error
+            def fail_fn(url, timeout=30):
+                raise RuntimeError("HTTP 404")
+            meta_err = te_data.fetch_cordis_xml_meta("999000001", td, fetch_fn=fail_fn)
+            self.assertEqual(meta_err, {})
+
 
 if __name__ == "__main__":
     unittest.main()

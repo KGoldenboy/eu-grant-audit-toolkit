@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
@@ -34,6 +35,11 @@ from .common import (
 )
 
 CORDIS_ZIP_URL = "https://cordis.europa.eu/data/cordis-HORIZONprojects-csv.zip"
+H2020_ZIP_URL = "https://cordis.europa.eu/data/cordis-h2020projects-csv.zip"
+PROGRAMME_ZIPS = {
+    "HORIZON": ("cordis-HORIZONprojects-csv.zip", CORDIS_ZIP_URL),
+    "H2020": ("cordis-h2020projects-csv.zip", H2020_ZIP_URL),
+}
 FTS_HELP_URL = "https://ec.europa.eu/budget/financial-transparency-system/help.html"
 FTS_CSV_URL = "https://ec.europa.eu/budget/financial-transparency-system/download/{year}_FTS_dataset_en.csv"
 DL_UA = "eu-grant-audit-toolkit/1.0"
@@ -120,11 +126,16 @@ def download(url, dest, force=False, timeout=180, urlopen_fn=None):
     return {"url": url, "bytes": size, "sha256": h.hexdigest(), "date": date.today().isoformat()}
 
 
-def build_targets(years):
-    targets = [
-        ("cordis-HORIZONprojects-csv.zip", CORDIS_ZIP_URL),
-        ("fts_help.html", FTS_HELP_URL),
-    ]
+def build_targets(years, programme="horizon"):
+    prog = (programme or "horizon").lower()
+    targets = []
+    if prog in ("horizon", "all"):
+        targets.append(PROGRAMME_ZIPS["HORIZON"])
+    if prog in ("h2020", "all"):
+        targets.append(PROGRAMME_ZIPS["H2020"])
+    if not targets:
+        raise ValueError(f"programme invalide: {programme!r} (horizon|h2020|all)")
+    targets.append(("fts_help.html", FTS_HELP_URL))
     for y in years:
         y = str(y).strip()
         if not y.isdigit() or len(y) != 4:
@@ -136,6 +147,8 @@ def build_targets(years):
 def download_main(argv=None, urlopen_fn=None):
     parser = argparse.ArgumentParser(description="Télécharge les archives officielles CORDIS/FTS dans raw/.")
     parser.add_argument("--years", nargs="*", default=[], help="Années FTS à télécharger (ex: 2021 2022 2023 2024 2025).")
+    parser.add_argument("--programme", choices=("horizon", "h2020", "all"), default="horizon",
+                        help="Programme CORDIS à télécharger (défaut: horizon).")
     parser.add_argument("--raw-dir", default=str(ROOT / "raw"), help="Dossier de destination (défaut: raw/).")
     parser.add_argument("--force", action="store_true", help="Retélécharger même si le fichier existe.")
     args = parser.parse_args(argv)
@@ -151,7 +164,7 @@ def download_main(argv=None, urlopen_fn=None):
         except Exception:
             pass
     try:
-        for name, url in build_targets(args.years):
+        for name, url in build_targets(args.years, programme=args.programme):
             manifest["files"][name] = download(url, raw_dir / name, force=args.force, urlopen_fn=urlopen_fn)
         manifest["generated"] = date.today().isoformat()
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -217,7 +230,30 @@ def _extract_acronym_tokens(acronym, subject):
     return toks
 
 
-def build_index(raw_dir=None, out=None):
+def _normalize_programme(val, default="HORIZON"):
+    s = str(val or "").strip().upper()
+    if "H2020" in s:
+        return "H2020"
+    if "HORIZON" in s:
+        return "HORIZON"
+    return default
+
+
+def _cordis_archives(raw_dir, programme=None):
+    raw_dir = Path(raw_dir)
+    prog = (programme or "all").upper()
+    order = ["HORIZON", "H2020"] if prog == "ALL" else [prog]
+    found = []
+    for p in order:
+        if p in PROGRAMME_ZIPS:
+            zname, zurl = PROGRAMME_ZIPS[p]
+            zpath = raw_dir / zname
+            if zpath.exists():
+                found.append((p, zpath, zurl))
+    return found
+
+
+def build_index(raw_dir=None, out=None, programme="all"):
     raw_dir = Path(raw_dir) if raw_dir is not None else raw_root()
     out = Path(out) if out else raw_dir / "index.db"
     tmp = out.with_suffix(".db.tmp")
@@ -227,7 +263,7 @@ def build_index(raw_dir=None, out=None):
     use_fts5 = has_fts5(con)
     con.executescript("""
         create table meta(key text primary key, value text);
-        create table cordis_projects(id text primary key, line integer, data text);
+        create table cordis_projects(id text primary key, line integer, programme text, data text);
         create table cordis_orgs(project_id text, org_id text, line integer, data text);
         create table fts_rows(year integer, line integer, ref text, subject text, project_id text,
                               acronym text, a text, b text, consumed text, ab text,
@@ -251,33 +287,40 @@ def build_index(raw_dir=None, out=None):
     for name, meta in files.items():
         con.execute("insert into meta values (?, ?)", (f"file:{name}:sha256", meta.get("sha256", "")))
 
-    with zipfile.ZipFile(raw_dir / "cordis-HORIZONprojects-csv.zip") as z:
-        with z.open("project.csv") as f:
-            reader = csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"), delimiter=";")
-            if reader.fieldnames is None or REQ_PROJ - set(reader.fieldnames):
-                con.close()
-                raise ValueError("project.csv: colonnes manquantes")
-            batch = []
-            for i, r in enumerate(reader, 2):
-                batch.append((r["id"], i, json.dumps(r, ensure_ascii=False)))
-                if len(batch) >= 2000:
-                    con.executemany("insert or replace into cordis_projects values (?,?,?)", batch)
-                    batch.clear()
-            if batch:
-                con.executemany("insert or replace into cordis_projects values (?,?,?)", batch)
-        with z.open("organization.csv") as f:
-            reader = csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"), delimiter=";")
-            if reader.fieldnames is None or REQ_ORG - set(reader.fieldnames):
-                con.close()
-                raise ValueError("organization.csv: colonnes manquantes")
-            batch = []
-            for i, r in enumerate(reader, 2):
-                batch.append((r["projectID"], r["organisationID"], i, json.dumps(r, ensure_ascii=False)))
-                if len(batch) >= 4000:
+    archives = _cordis_archives(raw_dir, programme=programme)
+    if not archives:
+        con.close()
+        raise FileNotFoundError(f"aucune archive CORDIS trouvée dans {raw_dir}")
+    for default_prog, zpath, _zurl in archives:
+        with zipfile.ZipFile(zpath) as z:
+            with z.open("project.csv") as f:
+                reader = csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"), delimiter=";")
+                if reader.fieldnames is None or REQ_PROJ - set(reader.fieldnames):
+                    con.close()
+                    raise ValueError(f"{zpath.name}/project.csv: colonnes manquantes")
+                batch = []
+                for i, r in enumerate(reader, 2):
+                    prog_val = _normalize_programme(r.get("frameworkProgramme"), default=default_prog)
+                    batch.append((r["id"], i, prog_val, json.dumps(r, ensure_ascii=False)))
+                    if len(batch) >= 2000:
+                        con.executemany("insert or replace into cordis_projects values (?,?,?,?)", batch)
+                        batch.clear()
+                if batch:
+                    con.executemany("insert or replace into cordis_projects values (?,?,?,?)", batch)
+            with z.open("organization.csv") as f:
+                reader = csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"), delimiter=";")
+                if reader.fieldnames is None or REQ_ORG - set(reader.fieldnames):
+                    con.close()
+                    raise ValueError(f"{zpath.name}/organization.csv: colonnes manquantes")
+                batch = []
+                for i, r in enumerate(reader, 2):
+                    batch.append((r["projectID"], r["organisationID"], i, json.dumps(r, ensure_ascii=False)))
+                    if len(batch) >= 4000:
+                        con.executemany("insert into cordis_orgs values (?,?,?,?)", batch)
+                        batch.clear()
+                if batch:
                     con.executemany("insert into cordis_orgs values (?,?,?,?)", batch)
-                    batch.clear()
-            if batch:
-                con.executemany("insert into cordis_orgs values (?,?,?,?)", batch)
+        print(f"indexé {zpath.name} ({default_prog})")
 
     for fn in sorted(raw_dir.glob("*_FTS_dataset_en.csv")):
         year = int(fn.name[:4])
@@ -363,8 +406,9 @@ def index_main(argv=None):
     ap = argparse.ArgumentParser(description="Construit raw/index.db (CORDIS + FTS).")
     ap.add_argument("--raw-dir", default=str(raw_root()))
     ap.add_argument("--out", default=None)
+    ap.add_argument("--programme", choices=("horizon", "h2020", "all"), default="all")
     args = ap.parse_args(argv)
-    build_index(Path(args.raw_dir), Path(args.out) if args.out else None)
+    build_index(Path(args.raw_dir), Path(args.out) if args.out else None, programme=args.programme)
     return 0
 
 
@@ -448,19 +492,32 @@ def _record_fts_hit(y, i, ref_raw, subject, pid, a_raw, b_raw, consumed_raw, ab_
         refs[ref] = rec
 
 
-def extract_facts(case_id, raw_dir=None, include_overlap_context=False):
+def extract_facts(case_id, raw_dir=None, include_overlap_context=False, programme=None):
     case_id = str(case_id)
     raw = Path(raw_dir) if raw_dir is not None else raw_root()
     use_index = case_id.isdigit() and 6 <= len(case_id) <= 10 and index_is_current(raw)
 
     other_projects = []
+    detected_prog = _normalize_programme(programme, default="HORIZON") if programme else "HORIZON"
+    cordis_zip_url = PROGRAMME_ZIPS.get(detected_prog, PROGRAMME_ZIPS["HORIZON"])[1]
     if use_index:
         con = sqlite3.connect(f"file:{raw / 'index.db'}?mode=ro", uri=True)
         try:
-            row = con.execute("select line, data from cordis_projects where id=?", (case_id,)).fetchone()
-            if not row:
-                raise LookupError(f"CORDIS project {case_id} introuvable dans le zip")
-            proj_line, proj = row[0], json.loads(row[1])
+            cols = {r[1] for r in con.execute("pragma table_info(cordis_projects)").fetchall()}
+            if "programme" in cols:
+                row = con.execute("select line, programme, data from cordis_projects where id=?", (case_id,)).fetchone()
+                if not row:
+                    raise LookupError(f"CORDIS project {case_id} introuvable dans l'index")
+                proj_line, row_prog, proj_json = row
+                proj = json.loads(proj_json)
+                detected_prog = _normalize_programme(row_prog or proj.get("frameworkProgramme"), default="HORIZON")
+            else:
+                row = con.execute("select line, data from cordis_projects where id=?", (case_id,)).fetchone()
+                if not row:
+                    raise LookupError(f"CORDIS project {case_id} introuvable dans l'index")
+                proj_line, proj = row[0], json.loads(row[1])
+                detected_prog = _normalize_programme(proj.get("frameworkProgramme"), default="HORIZON")
+            cordis_zip_url = PROGRAMME_ZIPS.get(detected_prog, PROGRAMME_ZIPS["HORIZON"])[1]
             org_rows = con.execute(
                 "select line, data from cordis_orgs where project_id=? order by line", (case_id,)
             ).fetchall()
@@ -502,60 +559,68 @@ def extract_facts(case_id, raw_dir=None, include_overlap_context=False):
             raise
     else:
         con = None
-        with zipfile.ZipFile(raw / "cordis-HORIZONprojects-csv.zip") as z:
-            def rows(name):
-                with z.open(name + ".csv") as f:
-                    yield from csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"), delimiter=";")
+        archives = _cordis_archives(raw, programme=programme)
+        if not archives:
+            raise FileNotFoundError(f"aucune archive CORDIS trouvée dans {raw}")
+        proj = None
+        proj_line = None
+        orgs, org_lines = [], []
+        pics = set()
+        for arch_prog, zpath, zurl in archives:
+            with zipfile.ZipFile(zpath) as z:
+                def rows(name):
+                    with z.open(name + ".csv") as f:
+                        yield from csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"), delimiter=";")
 
-            proj = None
-            proj_line = None
-            proj_fields = None
-            for i, r in enumerate(rows("project"), 2):
-                if proj_fields is None:
-                    proj_fields = set(r.keys())
-                    missing = REQ_PROJ - proj_fields
-                    if missing:
-                        raise ValueError(f"project.csv: colonnes manquantes {sorted(missing)}")
-                if r["id"] == case_id:
-                    proj, proj_line = r, i
-                    break
-            if not proj:
-                raise LookupError(f"CORDIS project {case_id} introuvable dans le zip")
-
-            orgs, org_lines = [], []
-            org_fields = None
-            for i, r in enumerate(rows("organization"), 2):
-                if org_fields is None:
-                    org_fields = set(r.keys())
-                    missing = REQ_ORG - org_fields
-                    if missing:
-                        raise ValueError(f"organization.csv: colonnes manquantes {sorted(missing)}")
-                if r["projectID"] == case_id:
-                    orgs.append(r)
-                    org_lines.append(i)
-
-            pics = {r["organisationID"] for r in orgs if r["organisationID"]}
-            if include_overlap_context and pics:
-                other_links = [
-                    {
-                        "organisationID": r["organisationID"], "name": r["name"],
-                        "projectID": r["projectID"], "role": r["role"],
-                        "endOfParticipation": r.get("endOfParticipation"),
-                    }
-                    for r in rows("organization")
-                    if r["organisationID"] in pics and r["projectID"] != case_id
-                ]
-                other_ids = {x["projectID"] for x in other_links}
-                other_proj = {r["id"]: r for r in rows("project") if r["id"] in other_ids} if other_ids else {}
-                for link in other_links:
-                    p = other_proj.get(link["projectID"], {})
-                    other_projects.append({
-                        **link,
-                        "project_acronym": p.get("acronym"), "project_title": p.get("title"),
-                        "status": p.get("status"), "startDate": p.get("startDate"), "endDate": p.get("endDate"),
-                        "ecMaxContribution": p.get("ecMaxContribution"),
-                    })
-                other_projects.sort(key=lambda x: (x["projectID"], x["organisationID"]))
+                proj_fields = None
+                for i, r in enumerate(rows("project"), 2):
+                    if proj_fields is None:
+                        proj_fields = set(r.keys())
+                        missing = REQ_PROJ - proj_fields
+                        if missing:
+                            raise ValueError(f"{zpath.name}/project.csv: colonnes manquantes {sorted(missing)}")
+                    if r["id"] == case_id:
+                        proj, proj_line = r, i
+                        detected_prog = _normalize_programme(r.get("frameworkProgramme"), default=arch_prog)
+                        cordis_zip_url = zurl
+                        break
+                if not proj:
+                    continue
+                org_fields = None
+                for i, r in enumerate(rows("organization"), 2):
+                    if org_fields is None:
+                        org_fields = set(r.keys())
+                        missing = REQ_ORG - org_fields
+                        if missing:
+                            raise ValueError(f"{zpath.name}/organization.csv: colonnes manquantes {sorted(missing)}")
+                    if r["projectID"] == case_id:
+                        orgs.append(r)
+                        org_lines.append(i)
+                pics = {r["organisationID"] for r in orgs if r["organisationID"]}
+                if include_overlap_context and pics:
+                    other_links = [
+                        {
+                            "organisationID": r["organisationID"], "name": r["name"],
+                            "projectID": r["projectID"], "role": r["role"],
+                            "endOfParticipation": r.get("endOfParticipation"),
+                        }
+                        for r in rows("organization")
+                        if r["organisationID"] in pics and r["projectID"] != case_id
+                    ]
+                    other_ids = {x["projectID"] for x in other_links}
+                    other_proj = {r["id"]: r for r in rows("project") if r["id"] in other_ids} if other_ids else {}
+                    for link in other_links:
+                        p = other_proj.get(link["projectID"], {})
+                        other_projects.append({
+                            **link,
+                            "project_acronym": p.get("acronym"), "project_title": p.get("title"),
+                            "status": p.get("status"), "startDate": p.get("startDate"), "endDate": p.get("endDate"),
+                            "ecMaxContribution": p.get("ecMaxContribution"),
+                        })
+                    other_projects.sort(key=lambda x: (x["projectID"], x["organisationID"]))
+                break
+        if not proj:
+            raise LookupError(f"CORDIS project {case_id} introuvable dans le zip")
 
     coord = next((r for r in orgs if r["role"] == "coordinator" and r.get("endOfParticipation") != "true"), None)
     if coord is None:
@@ -688,9 +753,12 @@ def extract_facts(case_id, raw_dir=None, include_overlap_context=False):
             "cordis_fiche": f"https://cordis.europa.eu/project/id/{case_id}/fr",
             "cordis_reporting": f"https://cordis.europa.eu/project/id/{case_id}/reporting",
             "fts_help": FTS_HELP_URL,
-            "cordis_zip": CORDIS_ZIP_URL,
+            "cordis_zip": cordis_zip_url,
         },
         "cordis": {
+            "programme": detected_prog,
+            "title": proj.get("title") or "",
+            "acronym": acronym,
             "project_csv_line": proj_line,
             "org_csv_lines": [min(org_lines), max(org_lines)] if org_lines else [],
             "org_rows": len(orgs),
@@ -739,6 +807,7 @@ def extract_main(argv=None):
     ap.add_argument("case_id")
     ap.add_argument("out_json")
     ap.add_argument("raw_dir", nargs="?", default=None)
+    ap.add_argument("--programme", choices=("horizon", "h2020"), default=None)
     ap.add_argument("--include-overlap-context", action="store_true")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
@@ -746,6 +815,7 @@ def extract_main(argv=None):
         registry = extract_facts(
             args.case_id, raw_dir=args.raw_dir,
             include_overlap_context=args.include_overlap_context,
+            programme=args.programme,
         )
     except Exception as exc:
         print(str(exc), file=sys.stderr)
@@ -873,7 +943,43 @@ def _paired_project(raw_dir, other_id, own_org_ids):
     }
 
 
-def build_facts_base(registry, audit_flag, raw_dir):
+def parse_cordis_xml_meta(xml_bytes):
+    """Extrait contentUpdateDate / lastUpdateDate / rcn depuis ?format=xml (insensible au namespace)."""
+    root = ET.fromstring(xml_bytes)
+    meta = {}
+    for elem in root.iter():
+        tag = elem.tag.rsplit("}", 1)[-1].lower()
+        val = (elem.text or "").strip()
+        if not val:
+            continue
+        if tag in ("contentupdatedate", "lastupdatedate") and "content_update_date" not in meta:
+            m = re.match(r"(\d{4}-\d{2}-\d{2})", val)
+            meta["content_update_date"] = m.group(1) if m else val
+        elif tag == "rcn" and "rcn" not in meta:
+            meta["rcn"] = val
+    return meta
+
+
+def fetch_cordis_xml_meta(case_id, raw_dir, fetch_fn=None):
+    """Récupère optionnellement https://cordis.europa.eu/project/id/<ID>?format=xml avec repli silencieux."""
+    fn = fetch_fn or fetch
+    url = f"https://cordis.europa.eu/project/id/{case_id}?format=xml"
+    try:
+        _status, body = fn(url, timeout=30)
+        meta = parse_cordis_xml_meta(body)
+        if meta:
+            xml_path = Path(raw_dir) / f"cordis_{case_id}.xml"
+            xml_path.write_bytes(body)
+            meta["xml_url"] = url
+            meta["xml_file"] = xml_path.name
+            print(f"GET {url} -> contentUpdateDate={meta.get('content_update_date', 'n/d')}")
+        return meta
+    except Exception as exc:
+        print(f"NOTE: métadonnées XML CORDIS indisponibles ({exc}) — repli silencieux")
+        return {}
+
+
+def build_facts_base(registry, audit_flag, raw_dir, sources_meta=None):
     c = registry.get("cordis", {})
     benef = [
         {
@@ -886,6 +992,9 @@ def build_facts_base(registry, audit_flag, raw_dir):
         for b in c.get("beneficiaries", [])
     ]
     cordis = {
+        "programme": c.get("programme", "HORIZON"),
+        "title": c.get("title", ""),
+        "acronym": c.get("acronym", ""),
         "convention": c.get("convention"),
         "plafond_ue": c.get("plafond_ue"),
         "cout_total": c.get("cout_total"),
@@ -945,6 +1054,11 @@ def build_facts_base(registry, audit_flag, raw_dir):
         "cordis": cordis,
         "fts": fts,
     }
+    if sources_meta:
+        base["sources_meta"] = {
+            "cordis_content_update_date": sources_meta.get("content_update_date"),
+            "cordis_rcn": sources_meta.get("rcn"),
+        }
     if audit_flag.get("kind") == "overlap" and audit_flag.get("other"):
         own_ids = {b.get("organisationID") for b in c.get("beneficiaries", []) if b.get("organisationID")}
         paired = _paired_project(raw_dir, str(audit_flag["other"]), own_ids)
@@ -953,17 +1067,17 @@ def build_facts_base(registry, audit_flag, raw_dir):
     return base
 
 
-def write_facts_base(case_id, case_dir, audit_flag):
+def write_facts_base(case_id, case_dir, audit_flag, sources_meta=None, programme=None):
     """Extrait directement in-process via extract_facts (aucun sous-processus)."""
-    registry = extract_facts(case_id, raw_dir=raw_root())
-    base = build_facts_base(registry, audit_flag, Path(case_dir) / "raw")
+    registry = extract_facts(case_id, raw_dir=raw_root(), programme=programme)
+    base = build_facts_base(registry, audit_flag, Path(case_dir) / "raw", sources_meta=sources_meta)
     out = Path(case_dir) / "facts-base.json"
     out.write_text(json.dumps(base, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
     print(f"OK: {out.name} généré ({out.stat().st_size} octets)")
     return out
 
 
-def write_sources(case_dir, case_id, audit_flag, pages, today):
+def write_sources(case_dir, case_id, audit_flag, pages, today, xml_meta=None):
     def page_block(ref, page):
         return [
             f"[{ref}] {page['url']}",
@@ -971,6 +1085,8 @@ def write_sources(case_dir, case_id, audit_flag, pages, today):
         ]
 
     lines = [f"URLs des pièces primaires (consultées le {today}) :"]
+    if xml_meta and xml_meta.get("content_update_date"):
+        lines.append(f"Date de mise à jour CORDIS officielle (XML ?format=xml) : {xml_meta['content_update_date']}")
     lines += page_block(1, pages["fr"])
     lines.append(f"[2] {FTS_HELP_URL}")
     lines.append("    copie locale : raw/fts_help.html ; CSV locaux : raw/AAAA_FTS_dataset_en.csv")
@@ -1004,6 +1120,8 @@ def prepare_main(argv=None, fetch_fn=None, sleep_fn=None):
     parser = argparse.ArgumentParser(description="Prépare un dossier aveugle Transparence Europe (sans registry.json).")
     parser.add_argument("case_id")
     parser.add_argument("--skip-api-check", action="store_true", help="Ne pas appeler GET /api?case=<ID>.")
+    parser.add_argument("--skip-xml", action="store_true", help="Ne pas récupérer ?format=xml sur CORDIS.")
+    parser.add_argument("--programme", choices=("horizon", "h2020"), default=None)
     parser.add_argument("--refresh-base", action="store_true", help="Recalculer uniquement facts-base.json si raw/ existe.")
     args = parser.parse_args(argv)
     case_id = args.case_id
@@ -1023,7 +1141,7 @@ def prepare_main(argv=None, fetch_fn=None, sleep_fn=None):
         else:
             audit_flag, _ = _load_audit_flag(case_id)
         try:
-            write_facts_base(case_id, case_dir, audit_flag)
+            write_facts_base(case_id, case_dir, audit_flag, programme=args.programme)
         except Exception as exc:
             print(f"FAIL: facts-base.json impossible: {exc}")
             return 1
@@ -1051,14 +1169,15 @@ def prepare_main(argv=None, fetch_fn=None, sleep_fn=None):
         print(f"FAIL: téléchargement des pièces impossible: {exc}")
         return 1
 
-    write_sources(case_dir, case_id, audit_flag, pages, today)
+    xml_meta = {} if args.skip_xml else fetch_cordis_xml_meta(case_id, raw_dir, fetch_fn=fetch_fn)
+    write_sources(case_dir, case_id, audit_flag, pages, today, xml_meta=xml_meta)
     mission = MISSION_TEMPLATE.replace("{ID}", case_id)
     if audit_flag.get("kind") == "overlap" and audit_flag.get("other"):
         other = str(audit_flag["other"])
         mission += f"Contexte overlap : projet appairé {other} · https://cordis.europa.eu/project/id/{other}/fr\n"
     (case_dir / "mission.md").write_text(mission, encoding="utf-8")
     try:
-        write_facts_base(case_id, case_dir, audit_flag)
+        write_facts_base(case_id, case_dir, audit_flag, sources_meta=xml_meta, programme=args.programme)
     except Exception as exc:
         print(f"FAIL: facts-base.json impossible: {exc}")
         return 1

@@ -101,10 +101,17 @@ Reprendre les faits de `facts-base.json` et compléter avec le modèle, les sour
 
 Notes : `[3]` est l'URL `/fr` du projet appairé si `audit_flag.kind == "overlap"`, sinon `/reporting`. `fts.references` reprend les entrées compactes de `facts-base.json` (`year`, `ref`, `A`, `B`, `consumed`, `lines`) ; `fts.files` doit couvrir les fichiers de `facts-base.json` en noms seuls. Les champs `cordis` doivent être recopiés exactement depuis `facts-base.json` (ne pas arrondir ni reformater).
 
-## Sélection déterministe (`select_best.py`)
+## Modes d'exécution (`assisted` vs `raw`)
 
-Les candidats viennent de `config.json` (`--config`), avec repli automatique sur les fichiers `TE-<ID>__*.md` de `runs/` si aucun `config.json` n'est présent. Verrous bloquants : `LEAK == False` (audit `opencode.db` strictement optionnel, uniquement si `run-meta.json` contient des `sessionID` et que la base locale existe), `check_te.py --allow-suffixed-name` = `OK`, `0` erreur factuelle/chiffrée CORDIS ou FTS contre `registry.json`, au moins `1` citation littérale non-boilerplate de `[1]` ou `[3]` vérifiée dans le corpus local **et** dans le MD.
+- **`--mode assisted` (défaut de `te.py run` / `run_llm.py`)** : le modèle renvoie uniquement un JSON analytique compact (`verdict`, `confidence`, `sources_versions`, `qualitative_claims`, `conclusion`, `analyse_financement`, `objectifs_resultats`, `pertinence_limites`, `limitations`). `te_audit/render.py` assemble ensuite de manière 100 % déterministe le Markdown v6 (en-tête, 8 lignes CORDIS, 4 lignes FTS, traçabilité CSV/FTS exacte, `## Sources`) et le `facts-<ID>.json` complet.
+- **`--mode raw`** : enveloppe complète `{"md": ..., "facts": ...}` décrite ci-dessous, conservée pour le benchmark brut et le copier-coller Web manuel.
 
-Si deux candidats passent : plus bas nombre d'avertissements secondaires, puis plus grand nombre de citations probantes vérifiées (structurées avec `ref` en priorité), puis traçabilité fine (`project.csv` + `organization.csv` + lignes FTS) et marge `≤ 3 740`, puis priorité config. Si aucun ne passe : `NEEDS-REVIEW.md`, pas de `FINAL/`, code de sortie `2`.
+## Sélection déterministe (`select_best.py` / `te.py finalize`)
 
-Sorties : `cases/<ID>/FINAL/TE-<ID>.md` (nom exact, vérifié par `check_te.py` sans `--allow-suffixed-name`) et `cases/<ID>/SELECTION.md`.
+Les candidats viennent de `config.json` (`--config`), avec repli automatique sur les fichiers `TE-<ID>__*.md` de `runs/` si aucun `config.json` n'est présent. Verrous bloquants : `LEAK == False` (audit `opencode.db` strictement optionnel), `check_te.py --allow-suffixed-name` = `OK`, `0` erreur factuelle/chiffrée CORDIS ou FTS contre `registry.json`, au moins `1` citation littérale non-boilerplate vérifiée dans le MD **et** dans le fichier exact correspondant à sa référence `[1]` ou `[3]`.
+
+**Arbitrage critique :** si deux candidats éligibles divergent sur `Constat` avec au moins un `"Signaler une anomalie"`, ou sur `Résultat du calcul` (`"Calcul reproduit"` vs `"Contesté"`), la génération de `FINAL/` est bloquée (`NEEDS-REVIEW.md`, `selection.json` avec `"status": "needs_review"`, code de sortie `2`).
+
+Si deux candidats passent sans désaccord critique : plus bas nombre d'avertissements secondaires, puis `min(probative_valid, 2)`, puis traçabilité fine (`project.csv` + `organization.csv` + lignes FTS avec contexte de ligne explicite), puis nombre total de citations probantes et marge `≤ 3 740`, puis priorité config.
+
+Sorties : `cases/<ID>/FINAL/TE-<ID>.md`, `cases/<ID>/SELECTION.md` et `cases/<ID>/selection.json`.
