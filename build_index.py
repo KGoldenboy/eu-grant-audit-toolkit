@@ -17,7 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_RAW = Path(os.environ.get("TE_RAW_DIR") or (ROOT / "raw"))
-TOKEN_RE = re.compile(r"(?<![\d.])\d{6,10}(?![\d.])")
+TOKEN_RE = re.compile(r"(?<!\d)(?:(?<=[A-Za-z]\d\.)|(?<!\d\.))\d{6,10}(?!\d)(?!\.\d)")
+ACR_TOK_RE = re.compile(r"[a-z0-9]+")
 REQ_FTS = [
     "Reference (Budget)",
     "Commitment contracted amount (EUR) (A)",
@@ -73,6 +74,22 @@ def index_is_current(raw_dir, db_path=None):
     return True
 
 
+def has_fts5(con):
+    """Détecte à l'exécution si SQLite est compilé avec FTS5."""
+    try:
+        con.execute("create virtual table temp._fts5_probe using fts5(x)")
+        con.execute("drop table temp._fts5_probe")
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def _extract_acronym_tokens(acronym, subject):
+    toks = set(ACR_TOK_RE.findall((acronym or "").lower()))
+    toks.update(ACR_TOK_RE.findall((subject or "").lower()))
+    return toks
+
+
 def build(raw_dir=DEFAULT_RAW, out=None):
     raw_dir = Path(raw_dir)
     out = Path(out) if out else raw_dir / "index.db"
@@ -80,6 +97,7 @@ def build(raw_dir=DEFAULT_RAW, out=None):
     if tmp.exists():
         tmp.unlink()
     con = sqlite3.connect(tmp)
+    use_fts5 = has_fts5(con)
     con.executescript("""
         create table meta(key text primary key, value text);
         create table cordis_projects(id text primary key, line integer, data text);
@@ -90,9 +108,19 @@ def build(raw_dir=DEFAULT_RAW, out=None):
         create table fts_id_index(token text, year integer, line integer);
         create table fts_acronym_index(year integer, line integer, acronym_lower text, subject_lower text);
     """)
+    if use_fts5:
+        con.execute(
+            "create virtual table fts_acronym_fts using fts5("
+            "acronym, subject, year unindexed, line unindexed)"
+        )
+        acr_mode = "fts5"
+    else:
+        con.execute("create table fts_acronym_tokens(token text, year integer, line integer)")
+        acr_mode = "tokens"
 
     msha, files = manifest_info(raw_dir)
     con.execute("insert into meta values ('manifest_sha256', ?)", (msha or "",))
+    con.execute("insert into meta values ('acronym_index_mode', ?)", (acr_mode,))
     for name, meta in files.items():
         con.execute("insert into meta values (?, ?)", (f"file:{name}:sha256", meta.get("sha256", "")))
 
@@ -135,7 +163,7 @@ def build(raw_dir=DEFAULT_RAW, out=None):
             excluded = {col["Reference (Budget)"]}
             if lc_col:
                 excluded.add(lc_col)
-            rows_batch, tok_batch, acr_batch = [], [], []
+            rows_batch, tok_batch, acr_batch, acr_fts_batch, acr_tok_batch = [], [], [], [], []
             for i, row in enumerate(reader, 2):
                 ref = row.get(col["Reference (Budget)"])
                 subject = row.get(col["Subject of grant or contract"])
@@ -148,7 +176,14 @@ def build(raw_dir=DEFAULT_RAW, out=None):
                     row.get(col["Commitment consumed amount (EUR)"]),
                     row.get(col["Commitment total amount (EUR) (A+B)"]),
                 ))
-                acr_batch.append((year, i, (acr or "").lower(), (subject or "").lower()))
+                acr_l = (acr or "").lower()
+                subj_l = (subject or "").lower()
+                acr_batch.append((year, i, acr_l, subj_l))
+                if use_fts5:
+                    acr_fts_batch.append((acr or "", subject or "", year, i))
+                else:
+                    for at in _extract_acronym_tokens(acr, subject):
+                        acr_tok_batch.append((at, year, i))
                 toks = set()
                 for k, v in row.items():
                     if k in excluded or not v:
@@ -161,11 +196,21 @@ def build(raw_dir=DEFAULT_RAW, out=None):
                     con.executemany("insert into fts_rows values (?,?,?,?,?,?,?,?,?,?)", rows_batch)
                     con.executemany("insert into fts_id_index values (?,?,?)", tok_batch)
                     con.executemany("insert into fts_acronym_index values (?,?,?,?)", acr_batch)
+                    if use_fts5:
+                        con.executemany("insert into fts_acronym_fts(acronym, subject, year, line) values (?,?,?,?)", acr_fts_batch)
+                        acr_fts_batch.clear()
+                    else:
+                        con.executemany("insert into fts_acronym_tokens values (?,?,?)", acr_tok_batch)
+                        acr_tok_batch.clear()
                     rows_batch.clear(); tok_batch.clear(); acr_batch.clear()
             if rows_batch:
                 con.executemany("insert into fts_rows values (?,?,?,?,?,?,?,?,?,?)", rows_batch)
                 con.executemany("insert into fts_id_index values (?,?,?)", tok_batch)
                 con.executemany("insert into fts_acronym_index values (?,?,?,?)", acr_batch)
+                if use_fts5:
+                    con.executemany("insert into fts_acronym_fts(acronym, subject, year, line) values (?,?,?,?)", acr_fts_batch)
+                else:
+                    con.executemany("insert into fts_acronym_tokens values (?,?,?)", acr_tok_batch)
         print(f"indexé {fn.name}")
 
     con.executescript("""
@@ -174,6 +219,8 @@ def build(raw_dir=DEFAULT_RAW, out=None):
         create index idx_fts_id on fts_id_index(token);
         create index idx_fts_acr on fts_acronym_index(year, line);
     """)
+    if not use_fts5:
+        con.execute("create index idx_fts_acr_tok on fts_acronym_tokens(token)")
     con.commit()
     con.close()
     out.parent.mkdir(parents=True, exist_ok=True)

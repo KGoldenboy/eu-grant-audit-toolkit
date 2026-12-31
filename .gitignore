@@ -4,3 +4,5 @@ config.json
 __pycache__/
 *.pyc
 source_health_log.json
+QUEUE-TO-SUBMIT.md
+audit.json

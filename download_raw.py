@@ -4,10 +4,13 @@ Usage: python3 download_raw.py [--years 2021 2022 2023 2024 2025] [--raw-dir raw
 Aucun POST, aucune donnée envoyée ; uniquement des GET HTTPS vers europa.eu.
 """
 import argparse
+import csv
 import hashlib
 import json
+import re
 import sys
 import urllib.request
+import zipfile
 from datetime import date
 from pathlib import Path
 
@@ -17,6 +20,39 @@ FTS_HELP_URL = "https://ec.europa.eu/budget/financial-transparency-system/help.h
 FTS_CSV_URL = "https://ec.europa.eu/budget/financial-transparency-system/download/{year}_FTS_dataset_en.csv"
 UA = "eu-grant-audit-toolkit/1.0"
 CHUNK = 1024 * 1024
+REQ_CORDIS_CSV = {"project.csv", "organization.csv"}
+REQ_FTS_COLS = {
+    "reference (budget)",
+    "commitment contracted amount (eur) (a)",
+    "commitment consumed amount (eur)",
+    "subject of grant or contract",
+}
+
+
+def _norm_col(s):
+    return re.sub(r"\s+", " ", str(s)).strip().lower()
+
+
+def validate_downloaded_file(tmp_path, dest_name):
+    """Vérifie l'intégrité minimale avant remplacement atomique (ZIP CORDIS / CSV FTS)."""
+    lower = dest_name.lower()
+    if lower.endswith(".zip"):
+        if not zipfile.is_zipfile(tmp_path):
+            raise ValueError(f"{dest_name}: archive ZIP invalide ou corrompue")
+        with zipfile.ZipFile(tmp_path) as zf:
+            names = set(zf.namelist())
+            missing = sorted(REQ_CORDIS_CSV - names)
+            if missing:
+                raise ValueError(f"{dest_name}: fichier(s) manquant(s) dans le ZIP: {missing}")
+    elif lower.endswith("_fts_dataset_en.csv"):
+        with open(tmp_path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+            first_line = f.readline()
+        if not first_line.strip():
+            raise ValueError(f"{dest_name}: CSV FTS vide")
+        cols = {_norm_col(c) for c in next(csv.reader([first_line]))}
+        missing = sorted(REQ_FTS_COLS - cols)
+        if missing:
+            raise ValueError(f"{dest_name}: en-tête CSV FTS invalide (colonnes manquantes: {missing})")
 
 
 def sha256_file(path):
@@ -50,6 +86,7 @@ def download(url, dest, force=False, timeout=180):
                     f.write(chunk)
                     h.update(chunk)
                     size += len(chunk)
+        validate_downloaded_file(tmp, dest.name)
         tmp.replace(dest)
     except Exception:
         if tmp.exists():

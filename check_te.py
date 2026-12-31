@@ -35,8 +35,35 @@ BLOCKED_WORDS_RE = re.compile(
 )
 
 
+EMAIL_RE = re.compile(r"mailto:|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", re.I)
+PHONE_RE = re.compile(
+    r"(?i:\b(?:t[ée]l\.?|t[ée]l[ée]phone|telephone|phone|fax|mob\.?|gsm)\s*[:.]?\s*\+?\d[\d\s().-]{6,}\d)"
+    r"|(?<!\w)\+\d{1,3}[\s.-](?:\(0\)[\s.-]?)?\d(?:[\s.-]?\d){6,12}(?!\w)"
+    r"|\b0[1-9](?:[\s.-]\d{2}){4}\b"
+)
+HONORIFIC_RE = re.compile(
+    r"\b(?:M\.|Mme|Mr|Mrs|Ms|Dr|Pr)\s+(?!Sc\b|rer\b)[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,}"
+)
+QUOTED_SPAN_RE = re.compile(r"«[^»]*»|\"[^\"]*\"")
+
+
+def _strip_quoted_and_urls(text):
+    s = re.sub(r"https?://\S+", " ", text)
+    return QUOTED_SPAN_RE.sub(" ", s)
+
+
+def _strip_legal_exempt(text, fid):
+    out = []
+    for i, line in enumerate(text.splitlines()):
+        if i == 0 and line.startswith(f"# {fid} — "):
+            continue
+        if line.startswith("Coordinateur:"):
+            continue
+        out.append(line)
+    return _strip_quoted_and_urls("\n".join(out))
 def check_report(report_path, facts, allow_suffixed_name=False):
-    text = open(report_path, encoding="utf-8").read()
+    with open(report_path, encoding="utf-8") as f:
+        text = f.read()
     errors, warns = [], []
 
     def chk(cond, msg):
@@ -94,7 +121,8 @@ def check_report(report_path, facts, allow_suffixed_name=False):
     sections = ["Conclusion", "Financement et calcul", "Objectifs et résultats", "Pertinence et limites", "Sources"]
     heads = [l for l in lines if l.startswith("## ")]
     chk(heads == [f"## {s}" for s in sections], f"section headings mismatch: {heads}")
-    chk(text.count("**") == 0 and "*" not in text and "•" not in text and "```" not in text, "forbidden markdown markers")
+    text_no_quotes_or_urls = _strip_quoted_and_urls(text)
+    chk(text.count("**") == 0 and "*" not in text_no_quotes_or_urls and "•" not in text and "```" not in text, "forbidden markdown markers")
     chk(re.search(r"<[a-zA-Z/][^>]*>", text) is None, "HTML tag forbidden")
     chk(re.search(r"\|[-\s]*\|", text) is None, "Markdown table forbidden")
     chk(not any(l.startswith("### ") for l in lines), "subheading ### forbidden")
@@ -102,8 +130,8 @@ def check_report(report_path, facts, allow_suffixed_name=False):
     chk(not any(re.match(r"^\s*[-*]\s+", l) for l in body_after_header.splitlines()), "bullet list forbidden in body")
     chk("\r" not in text, "CRLF found")
 
-    # 1b. filtre légal FR + EN (formulation neutre obligatoire)
-    prose = re.sub(r"https?://\S+", " ", text)
+    # 1b. filtre légal FR + EN (titre officiel, coordinateur, URLs et citations verbatim exemptés)
+    prose = _strip_legal_exempt(text, fid)
     found = sorted({m.group(0).lower() for m in BLOCKED_WORDS_RE.finditer(prose)})
     chk(not found, f"termes accusatoires interdits: {found}")
 
@@ -140,12 +168,14 @@ def check_report(report_path, facts, allow_suffixed_name=False):
     for ref in active_refs:
         chk(ref in body, f"body missing consultation info for {ref}")
     chk(any(x in body.lower() for x in ("version", "mise à jour", "mis à jour")), "body missing source version/update info")
-    # emails / mailto (hors URLs)
-    for line in text.splitlines():
-        clean = re.sub(r"https?://\S+", " ", line)
-        if re.search(r"mailto:|\S+@\S+", clean, re.I):
-            warn(False, "email/mailto détecté dans le texte")
-            break
+    # RGPD : e-mails / mailto / téléphones bloquants ; honorifiques en WARN uniquement
+    text_no_urls = re.sub(r"https?://\S+", " ", text)
+    if EMAIL_RE.search(text_no_urls):
+        chk(False, "donnée personnelle interdite: email/mailto détecté dans le texte")
+    if PHONE_RE.search(text_no_urls):
+        chk(False, "donnée personnelle interdite: numéro de téléphone détecté dans le texte")
+    if HONORIFIC_RE.search(text_no_urls):
+        warn(False, "honorifique suivi d'un nom propre détecté (vérifier absence de particulier nommé)")
 
     # 2. exact CORDIS 8 lines
     cordis = facts["cordis"]

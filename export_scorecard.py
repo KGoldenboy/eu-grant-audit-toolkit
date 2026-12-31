@@ -19,7 +19,8 @@ from config_utils import brand_for_model, load_config  # noqa: E402
 CASES_DIR = Path(os.environ.get("TE_CASES_DIR", str(ROOT / "cases")))
 SCHEMA_PATH = ROOT / "schema" / "scorecard.schema.json"
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
-RUN_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+RUN_RE = re.compile(r"^(?!\.\.)[A-Za-z0-9._-]{1,80}$")
+PLACEHOLDER_HANDLES = {"your-github-handle", "octocat-placeholder"}
 
 try:
     from check_te import BLOCKED_WORDS_RE
@@ -157,10 +158,10 @@ def find_report(case_dir, case_id, run):
     raise FileNotFoundError(f"rapport TE-{case_id}.md introuvable pour le run {run!r}")
 
 
-def build_scorecard(case_id, run, config=None):
+def build_scorecard(case_id, run, config=None, allow_placeholder=False):
     if not ID_RE.match(case_id):
         raise ValueError(f"ID invalide: {case_id!r}")
-    if not RUN_RE.match(run or ""):
+    if not RUN_RE.match(run or "") or ".." in (run or ""):
         raise ValueError(f"slug de run invalide: {run!r}")
     case_base = Path(os.environ.get("TE_CASES_DIR", str(ROOT / "cases")))
     case_dir = (case_base / case_id).resolve()
@@ -218,7 +219,7 @@ def build_scorecard(case_id, run, config=None):
         category = "unexplained_termination" if statut == "TERMINATED" else "unexplained_allocation_gap"
     elif statut == "TERMINATED":
         category = "terminated_with_public_reason"
-    elif gap is not None and abs(gap) >= Decimal("0.01"):
+    elif (gap_dec := parse_decimal(gap_raw)) is not None and abs(gap_dec) >= Decimal("0.01"):
         category = "grant_amendment_or_unused_ceiling"
     else:
         category = "clean_match"
@@ -271,7 +272,7 @@ def build_scorecard(case_id, run, config=None):
             title = "Source"
         title = title[:200]
         stype = "official_eu" if is_official_eu_url(url) else "official_external_record"
-        accessed = str(s.get("consulted") or snapshot_date)[:10]
+        accessed = str(s.get("consulted") or s.get("date") or snapshot_date)[:10]
         sources.append({
             "url": url,
             "title": title,
@@ -339,6 +340,13 @@ def build_scorecard(case_id, run, config=None):
             if found:
                 raise ValueError(f"terme accusatoire interdit dans {field_name}: {found}")
 
+    github_handle = str(((cfg or {}).get("contributor") or {}).get("github_handle") or "your-github-handle").strip()
+    if github_handle in PLACEHOLDER_HANDLES and not allow_placeholder:
+        raise ValueError(
+            "contributor.github_handle vaut encore 'your-github-handle' : "
+            "configurez config.json (ou utilisez --allow-placeholder pour un test)"
+        )
+
     data = {
         "schema_version": "1.0",
         "grant_id": case_id,
@@ -346,7 +354,7 @@ def build_scorecard(case_id, run, config=None):
         "snapshot_date": snapshot_date,
         "submitted_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "contributor": {
-            "github_handle": str(((cfg or {}).get("contributor") or {}).get("github_handle") or "your-github-handle"),
+            "github_handle": github_handle,
             "submission_method": "manual_pr",
         },
         "ai": {
@@ -381,13 +389,17 @@ def main(argv=None):
     parser.add_argument("case_id")
     parser.add_argument("run", help="Slug du run présent dans cases/<ID>/runs/ (ou ds/hy legacy).")
     parser.add_argument("--config", default=None, help="Chemin config.json (défaut: config.json ou TE_CONFIG).")
+    parser.add_argument("--allow-placeholder", action="store_true",
+                        help="Autoriser contributor.github_handle='your-github-handle' (tests uniquement).")
     parser.add_argument("--validate-against-open-eu-audit", action="store_true",
                         help="Valider aussi contre le schéma open-eu-audit si le clone est présent.")
     args = parser.parse_args(argv)
 
     try:
         cfg = load_config(args.config) if args.config else load_config(os.environ.get("TE_CONFIG"))
-        data, facts_path, report_path = build_scorecard(args.case_id, args.run, cfg)
+        data, facts_path, report_path = build_scorecard(
+            args.case_id, args.run, cfg, allow_placeholder=args.allow_placeholder
+        )
     except Exception as exc:
         print(f"FAIL: {exc}")
         return 1

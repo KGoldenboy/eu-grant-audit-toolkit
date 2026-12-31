@@ -47,9 +47,9 @@ Reprendre les faits de `facts-base.json` et compléter avec le modèle, les sour
   "model": "<label exact du modèle>",
   "reasoning_effort": "high",
   "sources_consulted": [
-    {"ref": "[1]", "url": "https://cordis.europa.eu/project/id/<ID>/fr", "date": "AAAA-MM-JJ", "nature": "Fiche primaire CORDIS /fr"},
-    {"ref": "[2]", "url": "https://ec.europa.eu/budget/financial-transparency-system/help.html", "date": "AAAA-MM-JJ", "nature": "Aide FTS"},
-    {"ref": "[3]", "url": "https://cordis.europa.eu/project/id/<ID>/reporting", "date": "AAAA-MM-JJ", "nature": "Reporting CORDIS"}
+    {"ref": "[1]", "url": "https://cordis.europa.eu/project/id/<ID>/fr", "date": "AAAA-MM-JJ", "consulted": "AAAA-MM-JJ", "version": "<date de mise à jour ou année>", "nature": "Fiche primaire CORDIS /fr"},
+    {"ref": "[2]", "url": "https://ec.europa.eu/budget/financial-transparency-system/help.html", "date": "AAAA-MM-JJ", "consulted": "AAAA-MM-JJ", "version": "<date de mise à jour ou année>", "nature": "Aide FTS"},
+    {"ref": "[3]", "url": "https://cordis.europa.eu/project/id/<ID>/reporting", "date": "AAAA-MM-JJ", "consulted": "AAAA-MM-JJ", "version": "<date de mise à jour ou année>", "nature": "Reporting CORDIS"}
   ],
   "verdict": {
     "Constat": "Analyse simple",

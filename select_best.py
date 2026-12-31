@@ -206,14 +206,28 @@ def text_of(p):
     return norm(t)
 
 
-def corpus_ref_for_name(name, case_id):
-    if "fts_help" in name:
+def corpus_ref_for_name(name, case_id, is_overlap=False):
+    lower = name.lower()
+    if "fts_help" in lower:
         return "[2]"
-    if "_reporting" in name:
-        return "[3]"
-    if "_fr" in name:
-        return "[1]" if case_id in name else "[3]"
+    if "_reporting" in lower:
+        return None if is_overlap else "[3]"
+    if case_id and f"cordis_{case_id.lower()}" in lower:
+        return "[1]"
+    if "_fr" in lower:
+        return "[1]" if (case_id and case_id.lower() in lower) else "[3]"
     return None
+
+
+def _is_overlap_case(case_dir):
+    flag_path = case_dir / "audit_flag.json"
+    if not flag_path.exists():
+        return False
+    try:
+        flag = json.loads(flag_path.read_text(encoding="utf-8"))
+        return flag.get("kind") == "overlap" and bool(flag.get("other"))
+    except Exception:
+        return False
 
 
 def load_corpus(case_dir, case_id):
@@ -222,13 +236,14 @@ def load_corpus(case_dir, case_id):
     if raw.is_dir():
         for p in sorted(list(raw.glob("*.html")) + list(raw.glob("*.txt"))):
             corpus[p.name] = text_of(p)
-    help_path = ROOT / "raw" / "fts_help.html"
+    raw_root = Path(os.environ.get("TE_RAW_DIR") or (ROOT / "raw"))
+    help_path = raw_root / "fts_help.html"
     if help_path.exists():
         corpus["fts_help.html"] = text_of(help_path)
     return corpus
 
 
-def evaluate_citations(facts, md, corpus, case_id):
+def evaluate_citations(facts, md, corpus, case_id, is_overlap=False):
     nmd = norm(md)
     claims = facts.get("qualitative_claims", [])
     if not isinstance(claims, list):
@@ -251,6 +266,7 @@ def evaluate_citations(facts, md, corpus, case_id):
         stats["non_boilerplate"] += 1
         in_md = q in nmd
         hits = [name for name, txt in corpus.items() if q in txt]
+        implied = {corpus_ref_for_name(name, case_id, is_overlap=is_overlap) for name in hits}
         in_corpus = bool(hits)
         if in_md:
             stats["valid_in_md"] += 1
@@ -258,9 +274,9 @@ def evaluate_citations(facts, md, corpus, case_id):
             stats["valid_in_corpus"] += 1
         structured = isinstance(c, dict) and bool(str(ref or "").strip())
         if structured:
-            probative = str(ref).strip() in ("[1]", "[3]")
+            ref_str = str(ref).strip()
+            probative = ref_str in ("[1]", "[3]") and (ref_str in implied)
         else:
-            implied = {corpus_ref_for_name(name, case_id) for name in hits}
             probative = bool(implied & {"[1]", "[3]"})
         valid_probative = in_md and in_corpus and probative
         if valid_probative:
@@ -274,22 +290,42 @@ def evaluate_citations(facts, md, corpus, case_id):
     return stats
 
 
+def _line_near_label(md, label_pat, line_num, window=70):
+    if line_num is None:
+        return False
+    ln = re.escape(str(line_num))
+    num_pat = rf"(?:\blignes?\s+|\bl\.\s*)(?:\d+\s*(?:[-–—àa,]|et)\s*)*{ln}(?![\w\]])"
+    pat = (
+        rf"(?is)(?:{label_pat})[^\n.;]{{0,{window}}}{num_pat}"
+        rf"|{num_pat}[^\n.;]{{0,{window}}}(?:{label_pat})"
+    )
+    return re.search(pat, md) is not None
+
+
 def traceability(facts, md, registry):
     rc = registry.get("cordis", {})
     rf = registry.get("fts", {})
     hits_lines = []
     for h in rf.get("hits_all", []) or []:
         if isinstance(h, dict) and h.get("line") is not None:
-            hits_lines.append(str(h["line"]))
+            hits_lines.append(int(h["line"]))
     checks = []
     proj_line = rc.get("project_csv_line")
-    checks.append(bool(proj_line) and str(proj_line) in md)
+    checks.append(bool(proj_line) and _line_near_label(md, r"project\.csv", proj_line, window=50))
     org_lines = line_range(rc.get("org_csv_lines")) or []
-    checks.append(bool(org_lines) and all(str(x) in md for x in org_lines))
+    checks.append(
+        bool(org_lines)
+        and all(_line_near_label(md, r"organization\.csv", x, window=70) for x in org_lines)
+    )
     if hits_lines:
-        checks.append(min(hits_lines, key=int) in md and max(hits_lines, key=int) in md)
+        lo, hi = min(hits_lines), max(hits_lines)
+        fts_pat = r"(?:FTS|_FTS_dataset_en\.csv)"
+        checks.append(
+            _line_near_label(md, fts_pat, lo, window=90)
+            and _line_near_label(md, fts_pat, hi, window=90)
+        )
     else:
-        checks.append("FTS" in md or "FTS" in md.upper())
+        checks.append("FTS" in md.upper())
     return sum(1 for x in checks if x), checks
 
 
@@ -435,12 +471,12 @@ def evaluate_candidate(cand, case_id, case_dir, runs_dir, registry, expected, me
         reasons.append("erreurs données: " + "; ".join(data_errors[:6]) + (f" (+{len(data_errors)-6})" if len(data_errors) > 6 else ""))
     checks["data"] = not data_errors
 
-    # Verrou 4 : au moins 1 citation probante [1]/[3] littérale dans MD et corpus
+    # Verrou 4 : au moins 1 citation probante [1]/[3] littérale dans MD et sa source exacte
     corpus = load_corpus(case_dir, case_id)
-    citations = evaluate_citations(facts, md, corpus, case_id)
+    citations = evaluate_citations(facts, md, corpus, case_id, is_overlap=_is_overlap_case(case_dir))
     result["citations"] = citations
     if citations["probative_valid"] < 1:
-        reasons.append("aucune citation probante [1]/[3] non-boilerplate vérifiée dans le MD et le corpus")
+        reasons.append("aucune citation probante [1]/[3] non-boilerplate vérifiée dans le MD et la source correspondante")
     checks["citations"] = citations["probative_valid"] >= 1
 
     trace_count, trace_checks = traceability(facts, md, registry)
@@ -473,12 +509,87 @@ def ranking_key(result, priority):
 def verdict_diff(c1, c2):
     keys = ["Constat", "Résultat du calcul", "Signalement associé", "Pertinence"]
     diffs = []
+    l1 = c1.get("label") or c1.get("slug") or "model1"
+    l2 = c2.get("label") or c2.get("slug") or "model2"
     for k in keys:
         a = c1.get("verdict", {}).get(k)
         b = c2.get("verdict", {}).get(k)
         if a != b:
-            diffs.append(f"{k}: Kimi={a!r} / Hy={b!r}")
+            diffs.append(f"{k}: {l1}={a!r} / {l2}={b!r}")
     return diffs
+
+
+def critical_disagreements(eligible):
+    """Détecte les désaccords critiques qui imposent NEEDS-REVIEW au lieu d'écraser."""
+    if len(eligible) < 2:
+        return []
+    issues = []
+    constats = {r["label"]: (r.get("verdict") or {}).get("Constat") for r in eligible}
+    if len(set(constats.values())) > 1 and "Signaler une anomalie" in constats.values():
+        detail = ", ".join(f"{k}={v!r}" for k, v in constats.items())
+        issues.append(f"désaccord critique sur Constat ('Signaler une anomalie') : {detail}")
+    calc = {r["label"]: (r.get("verdict") or {}).get("Résultat du calcul") for r in eligible}
+    if "Calcul reproduit" in calc.values() and "Contesté" in calc.values():
+        detail = ", ".join(f"{k}={v!r}" for k, v in calc.items())
+        issues.append(f"désaccord critique sur Résultat du calcul (Calcul reproduit vs Contesté) : {detail}")
+    return issues
+
+
+def _compute_edito_diff(results):
+    with_verdict = [r for r in results if r.get("verdict")]
+    if len(with_verdict) <= 1:
+        return "non applicable", []
+    diffs = []
+    keys = ["Constat", "Résultat du calcul", "Signalement associé", "Pertinence"]
+    for k in keys:
+        vals = [(r.get("label") or r.get("slug"), r["verdict"].get(k)) for r in with_verdict]
+        if len({v for _, v in vals}) > 1:
+            detail = " / ".join(f"{lbl}={v!r}" for lbl, v in vals)
+            diffs.append(f"{k}: {detail}")
+    return ("oui" if diffs else "non"), diffs
+
+
+def write_selection_json(case_dir, case_id, status, results, winner, expected,
+                         edito_diff="non applicable", edito_diffs=None, critical_issues=None):
+    src = expected.get("expected", {}).get("sources", {})
+    payload = {
+        "case_id": case_id,
+        "status": status,
+        "winner": (
+            {
+                "slug": winner["slug"],
+                "label": winner["label"],
+                "effort": winner["effort"],
+                "length": winner.get("length", 0),
+                "probative_citations": (winner.get("citations") or {}).get("probative_valid", 0),
+                "trace_count": winner.get("trace_count", 0),
+            }
+            if winner else None
+        ),
+        "edito_diff": edito_diff,
+        "edito_diffs": edito_diffs or [],
+        "critical_disagreements": critical_issues or [],
+        "urls": {k: src.get(k) for k in ["[1]", "[2]", "[3]"]},
+        "candidates": [
+            {
+                "slug": r["slug"],
+                "label": r["label"],
+                "effort": r["effort"],
+                "eligible": bool(r.get("eligible")),
+                "warning_count": r.get("warning_count", 0),
+                "probative_citations": (r.get("citations") or {}).get("probative_valid", 0),
+                "structured_probative_citations": (r.get("citations") or {}).get("structured_probative_valid", 0),
+                "trace_count": r.get("trace_count", 0),
+                "length": r.get("length", 0),
+                "verdict": r.get("verdict", {}),
+                "reasons": r.get("reasons", []),
+            }
+            for r in results
+        ],
+    }
+    path = case_dir / "selection.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
 
 
 def score_line(r):
@@ -493,10 +604,18 @@ def score_line(r):
     )
 
 
-def write_needs_review(case_dir, case_id, results):
+def write_needs_review(case_dir, case_id, results, critical_issues=None):
     lines = [f"# NEEDS-REVIEW — {case_id}", ""]
-    lines.append("Aucun candidat n'a passé les verrous bloquants. Aucun `FINAL/TE-%s.md` n'a été créé." % case_id)
-    lines.append("")
+    if critical_issues:
+        lines.append("Désaccord critique entre candidats éligibles : arbitrage humain obligatoire. Aucun `FINAL/TE-%s.md` n'a été créé." % case_id)
+        lines.append("")
+        lines.append("## Désaccords critiques")
+        for issue in critical_issues:
+            lines.append(f"- {issue}")
+        lines.append("")
+    else:
+        lines.append("Aucun candidat n'a passé les verrous bloquants. Aucun `FINAL/TE-%s.md` n'a été créé." % case_id)
+        lines.append("")
     for r in results:
         lines.append(f"## {r['label']} — {r['effort']}")
         if r["reasons"]:
@@ -517,17 +636,21 @@ def write_selection(case_dir, case_id, results, winner, expected):
     for r in results:
         lines.append(f"- Score {r['label']} : {score_line(r)}")
     lines.append(f"- Longueur finale : {winner.get('length', 0)} caractères")
-    by_slug = {r["slug"]: r for r in results}
-    with_verdict = [r for r in results if r.get("verdict")]
-    if len(with_verdict) == 1:
+    edito_diff, diffs = _compute_edito_diff(results)
+    if edito_diff == "non applicable":
         lines.append("- EDITO_DIFF : non applicable (1 seul candidat complet)")
+    elif edito_diff == "oui":
+        lines.append("- EDITO_DIFF : oui — " + " ; ".join(diffs))
     else:
-        diffs = verdict_diff(results[0], results[1]) if len(results) >= 2 else []
-        lines.append("- EDITO_DIFF : " + ("oui — " + " ; ".join(diffs) if diffs else "non (verdicts identiques)"))
+        lines.append("- EDITO_DIFF : non (verdicts identiques)")
     src = expected.get("expected", {}).get("sources", {})
     lines.append("- URLs : " + " · ".join(f"{k} {src.get(k, '—')}" for k in ["[1]", "[2]", "[3]"]))
     path = case_dir / "SELECTION.md"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_selection_json(
+        case_dir, case_id, "final", results, winner, expected,
+        edito_diff=edito_diff, edito_diffs=diffs,
+    )
     return path
 
 
@@ -551,7 +674,15 @@ def select_case(case_id, case_dir, runs_dir, db_path=None, config=None, candidat
     ]
     eligible = [r for r in results if r["eligible"]]
     if not eligible:
+        edito_diff, diffs = _compute_edito_diff(results)
         write_needs_review(case_dir, case_id, results)
+        write_selection_json(case_dir, case_id, "needs_review", results, None, expected, edito_diff, diffs)
+        return 2, None, results
+    crit = critical_disagreements(eligible)
+    if crit:
+        edito_diff, diffs = _compute_edito_diff(results)
+        write_needs_review(case_dir, case_id, results, critical_issues=crit)
+        write_selection_json(case_dir, case_id, "needs_review", results, None, expected, edito_diff, diffs, crit)
         return 2, None, results
     winner = max(eligible, key=lambda r: r["score"])
     final_dir = case_dir / "FINAL"
@@ -567,7 +698,9 @@ def select_case(case_id, case_dir, runs_dir, db_path=None, config=None, candidat
         winner["reasons"].append("vérification finale check_te FAIL: " + " | ".join(r.stdout.splitlines()))
         if final_md.exists():
             final_md.unlink()
+        edito_diff, diffs = _compute_edito_diff(results)
         write_needs_review(case_dir, case_id, results)
+        write_selection_json(case_dir, case_id, "needs_review", results, None, expected, edito_diff, diffs)
         return 2, None, results
     write_selection(case_dir, case_id, results, winner, expected)
     return 0, final_md, results

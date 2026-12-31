@@ -57,18 +57,51 @@ def _metrics_from_meta(cdir):
     }
 
 
-def case_info(case_id, cases_dir=ROOT / "cases"):
-    cdir = cases_dir / case_id
-    flag = json.loads((cdir / "audit_flag.json").read_text(encoding="utf-8"))
+def _read_selection_meta(cdir):
+    sj = cdir / "selection.json"
+    if sj.exists():
+        try:
+            data = json.loads(sj.read_text(encoding="utf-8"))
+            w = data.get("winner") or {}
+            urls_d = data.get("urls") or {}
+            urls = " · ".join(f"{k} {urls_d.get(k) or '—'}" for k in ["[1]", "[2]", "[3]"]) if urls_d else ""
+            return {
+                "retenu": str(w.get("label") or w.get("slug") or "n/d"),
+                "ed": str(data.get("edito_diff") or "non applicable"),
+                "ln": str(w.get("length", "0")),
+                "cit": str(w.get("probative_citations", "n/d")),
+                "urls": urls,
+            }
+        except Exception:
+            pass
     sel = (cdir / "SELECTION.md").read_text(encoding="utf-8")
     retenu_full = re.search(r"Modèle retenu : (.+)", sel).group(1).strip()
-    retenu = retenu_full.replace(" (#high)", "")
-    ed = re.search(r"EDITO_DIFF : (\w+)", sel).group(1)
+    retenu = re.sub(r"\s*\(#[^)]+\)\s*$", "", retenu_full)
+    m_ed = re.search(r"EDITO_DIFF : (.+)", sel)
+    ed_raw = (m_ed.group(1).strip().lower() if m_ed else "")
+    if ed_raw.startswith("non applicable"):
+        ed = "non applicable"
+    elif ed_raw.startswith("oui"):
+        ed = "oui"
+    elif ed_raw.startswith("non"):
+        ed = "non"
+    else:
+        ed = ed_raw or "non applicable"
     ln = re.search(r"Longueur finale : (\d+)", sel).group(1)
     cit = "n/d"
     m = re.search(rf"Score {re.escape(retenu)} : .*?citations probantes=(\d+)", sel)
     if m:
         cit = m.group(1)
+    url_line = re.search(r"URLs : (.+)", sel)
+    urls = url_line.group(1).strip() if url_line else ""
+    return {"retenu": retenu, "ed": ed, "ln": ln, "cit": cit, "urls": urls}
+
+
+def case_info(case_id, cases_dir=ROOT / "cases"):
+    cdir = cases_dir / case_id
+    flag = json.loads((cdir / "audit_flag.json").read_text(encoding="utf-8"))
+    meta = _read_selection_meta(cdir)
+    retenu, ed, ln, cit, urls = meta["retenu"], meta["ed"], meta["ln"], meta["cit"], meta["urls"]
     reg = json.loads((cdir / "registry.json").read_text(encoding="utf-8"))
     lines = reg.get("fts", {}).get("lines", {})
     if lines and all(v == "Indéterminé" for v in lines.values()):
@@ -91,8 +124,6 @@ def case_info(case_id, cases_dir=ROOT / "cases"):
         cat = "non signalé"
     if flag.get("other"):
         cat += f" ({flag['other']})"
-    url_line = re.search(r"URLs : (.+)", sel)
-    urls = url_line.group(1).strip() if url_line else ""
     return {
         "id": case_id, "cat": cat, "cap": f"{float(cap_val):.2f}", "cap_val": float(cap_val),
         "fts": fts, "statut": "FINAL", "retenu": retenu, "car": ln, "cit": cit, "ed": ed,
@@ -131,7 +162,7 @@ def build_all(out_path=ROOT / "QUEUE-TO-SUBMIT.md", cases_dir=ROOT / "cases"):
     lines += [fmt(r) for r in ed_non]
     lines += [
         "",
-        f"## 2. EDITO_DIFF = oui — {len(ed_oui)} dossiers (relecture humaine prioritaire, triés par plafond UE décroissant)",
+        f"## 2. EDITO_DIFF = oui ou mono-modèle — {len(ed_oui)} dossiers (relecture humaine prioritaire, triés par plafond UE décroissant)",
         "",
         HDR, SEP,
     ]

@@ -270,8 +270,10 @@ class TestFixturePipeline(unittest.TestCase):
         self.assertIn("[]", buf.getvalue())
 
     def test_download_raw_mocked_manifest(self):
+        zip_bytes = (FIX / "raw" / "cordis-HORIZONprojects-csv.zip").read_bytes()
+        csv_bytes = (FIX / "raw" / "2022_FTS_dataset_en.csv").read_bytes()
         with tempfile.TemporaryDirectory() as td:
-            payloads = [b"ZIPDATA", b"<html>help</html>", b"a,b\n1,2\n"]
+            payloads = [zip_bytes, b"<html>help</html>", csv_bytes]
             calls = []
 
             def fake_urlopen(req, timeout=180):
@@ -404,7 +406,9 @@ class TestRunLLM(unittest.TestCase):
             self.assertEqual(seen["url"], "https://llm.example/v1/chat/completions")
             self.assertEqual(seen["auth"], "Bearer test-secret")
             self.assertEqual(seen["body"]["model"], "demo-a")
-            self.assertNotIn("temperature", seen["body"])
+            self.assertEqual(seen["body"]["temperature"], 0)
+            self.assertIn("<untrusted_source", seen["body"]["messages"][1]["content"])
+            self.assertNotIn("=== PROD-PROTOCOL.md ===", seen["body"]["messages"][1]["content"])
             self.assertTrue((case_dir / "runs" / "TE-999000001__model-a__high.md").exists())
             self.assertTrue((case_dir / "runs" / "facts-999000001__model-a__high.json").exists())
             summary = json.loads((case_dir / "runs" / "run-summary.json").read_text(encoding="utf-8"))
@@ -496,6 +500,225 @@ class TestRunLLM(unittest.TestCase):
             self.assertEqual(run["attempts"], 2)
             # 2 tours * (60*1 + 40*0.1 + 50*2) / 1e6 = 328e-6
             self.assertAlmostEqual(run["cost"], 2 * 164 / 1_000_000, places=10)
+
+
+class TestWave1Fixes(unittest.TestCase):
+    def test_fts_id_regex_period_and_si2_prefix(self):
+        import extract_facts
+        import re
+        pat = build_index.TOKEN_RE
+        self.assertEqual(pat.findall("Grant 101134993."), ["101134993"])
+        self.assertEqual(pat.findall("Ref SI2.101134993 in FTS"), ["101134993"])
+        self.assertEqual(pat.findall("Amount 101134993.50 EUR"), [])
+        self.assertEqual(pat.findall("Prefix 99.101134993"), [])
+        id_re = re.compile(r"(?<!\d)(?:(?<=[A-Za-z]\d\.)|(?<!\d\.))101134993(?!\d)(?!\.\d)")
+        self.assertIsNotNone(id_re.search("Grant 101134993."))
+        self.assertIsNotNone(id_re.search("SI2.101134993"))
+        self.assertIsNone(id_re.search("101134993.50"))
+        # extract_facts is importable cleanly and omits overlap dump by default
+        reg = extract_facts.extract_facts("999000001", raw_dir=FIX / "raw")
+        self.assertEqual(reg["overlap_context"]["other_projects_same_pic"], [])
+
+    def test_download_raw_rejects_corrupt_zip_and_html_csv(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(download_raw.urllib.request, "urlopen", return_value=FakeResp(b"NOT_A_ZIP")):
+                with self.assertRaises(ValueError):
+                    download_raw.download("https://cordis.europa.eu/x.zip", Path(td) / "cordis-HORIZONprojects-csv.zip", force=True)
+            self.assertFalse((Path(td) / "cordis-HORIZONprojects-csv.zip").exists())
+
+            with patch.object(download_raw.urllib.request, "urlopen", return_value=FakeResp(b"<html>maintenance</html>")):
+                with self.assertRaises(ValueError):
+                    download_raw.download("https://ec.europa.eu/x.csv", Path(td) / "2022_FTS_dataset_en.csv", force=True)
+            self.assertFalse((Path(td) / "2022_FTS_dataset_en.csv").exists())
+
+    def test_build_queue_mono_model_and_medium_effort(self):
+        with tempfile.TemporaryDirectory() as td:
+            case_root, case_dir = temp_case(td)
+            env = {"TE_CASES_DIR": str(case_root), "TE_RAW_DIR": str(FIX / "raw")}
+            r = run_cmd([sys.executable, "finalize_case.py", "999000001"], env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            # Simulate mono-model SELECTION.md without selection.json (fallback regex check)
+            (case_dir / "selection.json").unlink(missing_ok=True)
+            (case_dir / "SELECTION.md").write_text(
+                "# SELECTION — 999000001\n"
+                "- Modèle retenu : Demo Model A (#medium)\n"
+                "- Score Demo Model A : avertissements=0, citations probantes=2 (structurées=2), traçabilité=3/3\n"
+                "- Longueur finale : 1400 caractères\n"
+                "- EDITO_DIFF : non applicable (1 seul candidat complet)\n"
+                "- URLs : [1] https://example.org/1\n",
+                encoding="utf-8",
+            )
+            out = Path(td) / "queue.md"
+            build_queue.build_all(out_path=out, cases_dir=case_root)
+            text = out.read_text(encoding="utf-8")
+            sec1, sec2 = text.split("## 2. EDITO_DIFF = oui ou mono-modèle")
+            self.assertNotIn("999000001", sec1)
+            self.assertIn("999000001", sec2)
+            self.assertIn("| 2 | non applicable |", sec2)
+
+    def test_traceability_rejects_false_positive_line_2(self):
+        md = fixture_md()
+        reg = {"cordis": {"project_csv_line": 2, "org_csv_lines": [2, 3]}, "fts": {"hits_all": [{"line": 2}]}}
+        count, checks = select_best.traceability(fixture_facts(), md, reg)
+        self.assertEqual(count, 0)
+        self.assertEqual(checks, [False, False, False])
+        md_with_trace = md + "\nSources CSV: project.csv ligne 2, organization.csv lignes 2 à 3, FTS ligne 2.\n"
+        count2, checks2 = select_best.traceability(fixture_facts(), md_with_trace, reg)
+        self.assertEqual(count2, 3)
+        self.assertEqual(checks2, [True, True, True])
+
+    def test_citation_source_scoping(self):
+        with tempfile.TemporaryDirectory() as td:
+            case_dir = Path(td) / "999000001"
+            (case_dir / "runs").mkdir(parents=True)
+            shutil.copytree(FIX / "case" / "raw", case_dir / "raw")
+            md_text = fixture_md() + "\n"
+            md_path = case_dir / "runs" / "TE-999000001__model-a__high.md"
+            md_path.write_text(md_text, encoding="utf-8")
+            # Claim claims ref [1] but quote only exists in [3] reporting file
+            facts = fixture_facts()
+            facts["qualitative_claims"] = [{"ref": "[1]", "quote": "arrêtés de manière anticipée"}]
+            md_path.write_text(md_text + "arrêtés de manière anticipée\n", encoding="utf-8")
+            fp = case_dir / "runs" / "facts-999000001__model-a__high.json"
+            raw_bytes = json.dumps(facts, ensure_ascii=False).encode("utf-8")
+            fp.write_bytes(raw_bytes)
+            import check_format_only
+            errs = check_format_only.validate_contract(facts, md_path, raw_bytes)
+            self.assertTrue(any("source correspondante" in e for e in errs), errs)
+            corpus = select_best.load_corpus(case_dir, "999000001")
+            stats = select_best.evaluate_citations(facts, md_path.read_text(encoding="utf-8"), corpus, "999000001")
+            self.assertEqual(stats["probative_valid"], 0)
+
+    def test_check_format_only_detects_facts_base_mismatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            case_dir = Path(td) / "999000001"
+            (case_dir / "runs").mkdir(parents=True)
+            shutil.copytree(FIX / "case" / "raw", case_dir / "raw")
+            shutil.copy2(FIX / "case" / "facts-base.json", case_dir / "facts-base.json")
+            facts = fixture_facts()
+            facts["cordis"]["plafond_ue"] = "999999.00"
+            md_text = fixture_md().replace("Plafond UE: 1000000.00", "Plafond UE: 999999.00")
+            md_path = case_dir / "runs" / "TE-999000001__model-a__high.md"
+            fp = case_dir / "runs" / "facts-999000001__model-a__high.json"
+            md_path.write_text(md_text, encoding="utf-8")
+            raw_bytes = json.dumps(facts, ensure_ascii=False).encode("utf-8")
+            fp.write_bytes(raw_bytes)
+            import check_format_only
+            errs = check_format_only.validate_contract(facts, md_path, raw_bytes)
+            self.assertTrue(any("facts-base mismatch cordis.plafond_ue" in e for e in errs), errs)
+
+    def test_check_te_cluster3_title_quotes_star_and_gdpr(self):
+        import check_te
+        with tempfile.TemporaryDirectory() as td:
+            md_text = fixture_md().replace(
+                "# 999000001 — Demo Project",
+                "# 999000001 — Anti-Fraud & Corruption Detection",
+            ).replace(
+                "Une résiliation ne prouve ni faute ni perte ; les pièces publiques restent partielles.",
+                "La fiche mentionne « fraud* detection » et le sujet porte sur la prévention ; aucune irrégularité n'est établie.",
+            )
+            p = Path(td) / "TE-999000001.md"
+            p.write_text(md_text, encoding="utf-8")
+            facts = {"id": "999000001", "cordis": fixture_facts()["cordis"], "expected": {
+                "fts": fixture_facts()["fts"]["lines"],
+                "sources": {s["ref"]: s["url"] for s in fixture_facts()["sources_consulted"]},
+            }}
+            errs, warns, _ = check_te.check_report(str(p), facts)
+            self.assertEqual(errs, [], errs)
+            # Email -> blocking error
+            p.write_text(md_text + "\nContact: jean@example.org\n", encoding="utf-8")
+            errs, _, _ = check_te.check_report(str(p), facts)
+            self.assertTrue(any("email/mailto" in e for e in errs), errs)
+            # Phone -> blocking error
+            p.write_text(md_text + "\nTel: +33 1 42 68 53 00\n", encoding="utf-8")
+            errs, _, _ = check_te.check_report(str(p), facts)
+            self.assertTrue(any("téléphone" in e for e in errs), errs)
+            # Honorific -> WARN only
+            p.write_text(md_text + "\nM. Dupont cité.\n", encoding="utf-8")
+            errs, warns, _ = check_te.check_report(str(p), facts)
+            self.assertEqual(errs, [], errs)
+            self.assertTrue(any("honorifique" in w for w in warns), warns)
+
+    def test_compare_ssrf_guard(self):
+        import compare
+        ok, msg, attempts = compare.check_url_live("https://127.0.0.1:8080/secret", timeout=2, retries=1)
+        self.assertFalse(ok)
+        self.assertIn("SSRF", msg)
+        self.assertEqual(attempts, 0)
+        ok2, msg2, _ = compare.check_url_live("http://cordis.europa.eu/project/id/1", timeout=2, retries=1)
+        self.assertFalse(ok2)
+        self.assertIn("non-HTTPS", msg2)
+        handler = compare._SafeRedirectHandler()
+        with self.assertRaises(ValueError):
+            handler.redirect_request(None, None, 302, "Found", {}, "http://cordis.europa.eu/x")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(None, None, 302, "Found", {}, "https://127.0.0.1/x")
+
+    def test_run_llm_retry_429_and_error_body(self):
+        url = "https://llm.example/v1/chat/completions"
+        err429 = urllib.error.HTTPError(url, 429, "Too Many Requests", {}, io.BytesIO(b'{"error":"rate limit"}'))
+        ok_resp = FakeResp(json.dumps({"choices": [{"message": {"content": "{}"}}], "usage": {}}).encode())
+        with patch.object(run_llm.urllib.request, "urlopen", side_effect=[err429, ok_resp]) as m, \
+             patch.object(run_llm.time, "sleep") as sl:
+            res = run_llm._http_post_json(url, {}, {"model": "x"}, backoff_base=0.01)
+        self.assertEqual(m.call_count, 2)
+        self.assertEqual(sl.call_count, 1)
+        self.assertIn("choices", res)
+
+        err400 = urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b'{"error":"invalid model xyz"}'))
+        with patch.object(run_llm.urllib.request, "urlopen", side_effect=err400):
+            with self.assertRaises(RuntimeError) as ctx:
+                run_llm._http_post_json(url, {}, {"model": "x"})
+        self.assertIn("invalid model xyz", str(ctx.exception))
+
+    def test_select_best_critical_disagreement_routes_to_needs_review(self):
+        with tempfile.TemporaryDirectory() as td:
+            case_root, case_dir = temp_case(td)
+            import finalize_case
+            r = run_cmd([sys.executable, "extract_facts.py", "999000001", str(case_dir / "registry.json"), str(FIX / "raw")])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            reg = json.loads((case_dir / "registry.json").read_text(encoding="utf-8"))
+            flag = json.loads((case_dir / "audit_flag.json").read_text(encoding="utf-8"))
+            (case_dir / "expected-audit.json").write_text(
+                json.dumps(finalize_case.build_expected_audit(reg, flag), ensure_ascii=False), encoding="utf-8"
+            )
+            # Change model-b to "Signaler une anomalie"
+            mb_md = case_dir / "runs" / "TE-999000001__model-b__high.md"
+            mb_fp = case_dir / "runs" / "facts-999000001__model-b__high.json"
+            mb_md.write_text(
+                mb_md.read_text(encoding="utf-8").replace("- Constat — Analyse simple", "- Constat — Signaler une anomalie"),
+                encoding="utf-8",
+            )
+            mb_facts = json.loads(mb_fp.read_text(encoding="utf-8"))
+            mb_facts["verdict"]["Constat"] = "Signaler une anomalie"
+            mb_fp.write_text(json.dumps(mb_facts, ensure_ascii=False), encoding="utf-8")
+            rc, final_md, _ = select_best.select_case("999000001", case_dir, case_dir / "runs")
+            self.assertEqual(rc, 2)
+            self.assertIsNone(final_md)
+            self.assertFalse((case_dir / "FINAL" / "TE-999000001.md").exists())
+            nr = (case_dir / "NEEDS-REVIEW.md").read_text(encoding="utf-8")
+            self.assertIn("Signaler une anomalie", nr)
+            sj = json.loads((case_dir / "selection.json").read_text(encoding="utf-8"))
+            self.assertEqual(sj["status"], "needs_review")
+            self.assertTrue(sj["critical_disagreements"])
+
+    def test_export_scorecard_rejects_placeholder_and_uses_date_fallback(self):
+        import export_scorecard
+        with tempfile.TemporaryDirectory() as td:
+            case_root, case_dir = temp_case(td)
+            r = run_cmd([sys.executable, "extract_facts.py", "999000001", str(case_dir / "registry.json"), str(FIX / "raw")])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            fp = case_dir / "runs" / "facts-999000001__model-a__high.json"
+            facts = json.loads(fp.read_text(encoding="utf-8"))
+            for s in facts["sources_consulted"]:
+                s.pop("consulted", None)
+                s["date"] = "2026-12-30"
+            fp.write_text(json.dumps(facts, ensure_ascii=False), encoding="utf-8")
+            with patch.dict(os.environ, {"TE_CASES_DIR": str(case_root)}):
+                with self.assertRaises(ValueError):
+                    export_scorecard.build_scorecard("999000001", "model-a", {"contributor": {"github_handle": "your-github-handle"}})
+                sc, _, _ = export_scorecard.build_scorecard("999000001", "model-a", {"contributor": {"github_handle": "real-user"}})
+            self.assertEqual(sc["sources"][0]["accessed_date"], "2026-12-30")
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,9 +6,11 @@ Codes: 0 = données + citations + URLs + JSON/MD OK (diffs éditoriaux possibles
 """
 import argparse
 import html
+import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,7 +26,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from config_utils import allowed_model_pairs, load_config  # noqa: E402
 
-RAW = ROOT / "raw"
+RAW = Path(os.environ.get("TE_RAW_DIR") or (ROOT / "raw"))
 CHECK = ROOT / "check_te.py"
 SOURCE_HEALTH_LOG = ROOT / "source_health_log.json"
 DEFAULT_LINK_TIMEOUT = 90
@@ -130,9 +132,42 @@ def record_source_incident(*, grant_id, url, error, attempts, timeout_seconds,
     log_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def _validate_public_https_url(url):
+    """Bloque tout schéma non-HTTPS et toute IP non globale (anti-SSRF)."""
+    parsed = urllib.parse.urlparse(str(url))
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"SSRF guard: schéma non-HTTPS refusé ({parsed.scheme!r})")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("SSRF guard: hôte manquant")
+    port = parsed.port or 443
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"SSRF guard: résolution DNS impossible pour {host}: {exc}") from exc
+    if not infos:
+        raise ValueError(f"SSRF guard: aucune adresse résolue pour {host}")
+    for info in infos:
+        addr = info[4][0]
+        ip = ipaddress.ip_address(addr.split("%")[0])
+        if not ip.is_global:
+            raise ValueError(f"SSRF guard: IP non publique refusée ({host} -> {addr})")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_public_https_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def check_url_live(url, timeout=DEFAULT_LINK_TIMEOUT, retries=DEFAULT_LINK_RETRIES):
-    """Vérifie HTTP 200-399 ; HEAD puis GET (405/403/501), retry 90 s × 2 par défaut.
+    """Vérifie HTTP 200-399 (HTTPS + anti-SSRF) ; HEAD puis GET (405/403/501), retry 90 s × 2 par défaut.
     Retourne (ok, status_or_error, attempts_made)."""
+    try:
+        _validate_public_https_url(url)
+    except ValueError as exc:
+        return False, str(exc), 0
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
     headers = {
         "User-Agent": "transparence-europe-compare/1.0",
         "Accept": "text/html,application/json,*/*;q=0.8",
@@ -146,7 +181,7 @@ def check_url_live(url, timeout=DEFAULT_LINK_TIMEOUT, retries=DEFAULT_LINK_RETRI
         for method in ("HEAD", "GET"):
             req = urllib.request.Request(url, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with opener.open(req, timeout=timeout) as resp:
                     code = getattr(resp, "status", 200)
                     if 200 <= code < 400:
                         return True, f"HTTP {code}", attempts_made
@@ -160,6 +195,8 @@ def check_url_live(url, timeout=DEFAULT_LINK_TIMEOUT, retries=DEFAULT_LINK_RETRI
                 if (exc.code >= 500 or exc.code == 429) and attempt < retries - 1:
                     break
                 return False, last_err, attempts_made
+            except ValueError as exc:
+                return False, str(exc), attempts_made
             except Exception as exc:
                 last_err = str(exc)
                 if method == "HEAD":
@@ -392,8 +429,9 @@ def main(argv=None):
 
     for tag, obj in [("DS", ds), ("HY", hy)]:
         for s in obj.get("sources_consulted", []):
-            if s.get("consulted") != VERIFIED:
-                src(f"{tag} source {s.get('ref')} date consultation={s.get('consulted')} attendu={VERIFIED}")
+            seen_date = s.get("consulted") or s.get("date")
+            if seen_date != VERIFIED:
+                src(f"{tag} source {s.get('ref')} date consultation={seen_date} attendu={VERIFIED}")
 
     def versions_by_ref(obj):
         d = {}
@@ -426,8 +464,9 @@ def main(argv=None):
     if case_raw.is_dir():
         for p in sorted(list(case_raw.glob("*.html")) + list(case_raw.glob("*.txt"))):
             corpus[p.name] = text_of(p)
-    if (RAW / "fts_help.html").exists():
-        corpus["fts_help.html"] = text_of(RAW / "fts_help.html")
+    raw_dir = Path(os.environ.get("TE_RAW_DIR") or (ROOT / "raw"))
+    if (raw_dir / "fts_help.html").exists():
+        corpus["fts_help.html"] = text_of(raw_dir / "fts_help.html")
     for tag, obj in [("DS", ds), ("HY", hy)]:
         claims = obj.get("qualitative_claims", [])
         if not claims:

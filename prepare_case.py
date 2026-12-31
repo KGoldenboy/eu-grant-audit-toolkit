@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
+import build_index  # noqa: E402
 from config_utils import load_config  # noqa: E402
 
 CASES_DIR = Path(os.environ.get("TE_CASES_DIR", str(ROOT / "cases")))
@@ -125,21 +127,45 @@ def _dstr(d):
 
 
 def _paired_project(raw_dir, other_id, own_org_ids):
-    zpath = raw_root() / "cordis-HORIZONprojects-csv.zip"
-    if not zpath.exists():
-        zpath = raw_dir / "cordis-HORIZONprojects-csv.zip"
-    if not zpath.exists():
-        return None
-    with zipfile.ZipFile(zpath) as z:
-        with z.open("project.csv") as f:
-            proj = next((r for r in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"), delimiter=";") if r.get("id") == other_id), None)
-        if not proj:
+    proj = None
+    orgs = []
+    rroot = raw_root()
+    if other_id.isdigit() and 6 <= len(other_id) <= 10 and build_index.index_is_current(rroot):
+        try:
+            con = sqlite3.connect(f"file:{rroot / 'index.db'}?mode=ro", uri=True)
+            try:
+                row = con.execute("select data from cordis_projects where id=?", (other_id,)).fetchone()
+                if row:
+                    proj = json.loads(row[0])
+                    orgs = [
+                        json.loads(d[0])
+                        for d in con.execute(
+                            "select data from cordis_orgs where project_id=? order by line", (other_id,)
+                        ).fetchall()
+                    ]
+            finally:
+                con.close()
+        except sqlite3.Error:
+            proj = None
+            orgs = []
+    if proj is None:
+        zpath = rroot / "cordis-HORIZONprojects-csv.zip"
+        if not zpath.exists():
+            zpath = raw_dir / "cordis-HORIZONprojects-csv.zip"
+        if not zpath.exists():
             return None
-        orgs = []
-        with z.open("organization.csv") as f:
-            for r in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"), delimiter=";"):
-                if r.get("projectID") == other_id:
-                    orgs.append(r)
+        with zipfile.ZipFile(zpath) as z:
+            with z.open("project.csv") as f:
+                proj = next(
+                    (r for r in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"), delimiter=";") if r.get("id") == other_id),
+                    None,
+                )
+            if not proj:
+                return None
+            with z.open("organization.csv") as f:
+                for r in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"), delimiter=";"):
+                    if r.get("projectID") == other_id:
+                        orgs.append(r)
     paired_ids = {r.get("organisationID") for r in orgs if r.get("organisationID")}
     common, non_common = [], []
     for r in orgs:
@@ -223,6 +249,9 @@ def build_facts_base(registry, audit_flag, raw_dir):
         "references": references,
         "hits_lines_range": [min(hit_lines), max(hit_lines)] if hit_lines else [],
         "conflicts": rf.get("conflicts", []),
+        "conflicts_detail": rf.get("conflicts_detail", []),
+        "incomplete_refs": rf.get("incomplete_refs", []),
+        "rejected_rows": rf.get("rejected_rows", []),
         "lines": rf.get("lines", {}),
         "engagements": rf.get("engagements", {}),
     }
@@ -365,7 +394,7 @@ def main(argv=None):
         print(f"FAIL: facts-base.json impossible: {exc}")
         return 1
     print(f"OK: dossier préparé {case_dir} (raw, runs, FINAL, mission.md, audit_flag.json, sources.txt, facts-base.json)")
-    print("Aucun registry.json généré : lancer les 2 runs aveugles (kimi-k32-flash#high, hy41-flash#high) puis finalize_case.py")
+    print("Aucun registry.json généré : lancer les runs aveugles (python3 run_llm.py <ID>) puis finalize_case.py")
     return 0
 
 
