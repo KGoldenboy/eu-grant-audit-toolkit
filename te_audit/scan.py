@@ -191,7 +191,7 @@ def scan_index(raw_dir=None, programme="all", limit=None, max_org_projects=200, 
                     "conflicts": fts_info["conflicts"],
                     "severity": 3,
                 })
-            if fts_info["consumed"] is not None and cap is not None and cap > 0 and fts_info["consumed"] > cap:
+            if fts_info["consumed"] is not None and cap is not None and cap > 0 and (fts_info["consumed"] - cap) >= Decimal("1.00"):
                 flags.append({
                     "id": pid,
                     "kind": "fts_anomaly",

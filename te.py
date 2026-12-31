@@ -21,6 +21,7 @@ def _cmd_audit(argv):
     ap.add_argument("case_id")
     ap.add_argument("--config", default=None)
     ap.add_argument("--skip-api-check", action="store_true")
+    ap.add_argument("--with-xml", action="store_true")
     ap.add_argument("--skip-xml", action="store_true")
     ap.add_argument("--programme", choices=("horizon", "h2020"), default=None)
     ap.add_argument("--model", default=None)
@@ -31,6 +32,8 @@ def _cmd_audit(argv):
     prep_argv = [args.case_id]
     if args.skip_api_check:
         prep_argv.append("--skip-api-check")
+    if args.with_xml:
+        prep_argv.append("--with-xml")
     if args.skip_xml:
         prep_argv.append("--skip-xml")
     if args.programme:

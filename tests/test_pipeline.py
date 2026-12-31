@@ -134,7 +134,7 @@ class TestFixturePipeline(unittest.TestCase):
     def test_finalize_case_end_to_end_fallback_no_config(self):
         with tempfile.TemporaryDirectory() as td:
             case_root, case_dir = temp_case(td)
-            env = {"TE_CASES_DIR": str(case_root), "TE_RAW_DIR": str(FIX / "raw")}
+            env = {"TE_CASES_DIR": str(case_root), "TE_RAW_DIR": str(FIX / "raw"), "TE_CONFIG": str(Path(td) / "no-config.json")}
             r = run_cmd([sys.executable, "finalize_case.py", "999000001"], env=env)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             final_md = case_dir / "FINAL" / "TE-999000001.md"
@@ -354,7 +354,7 @@ class TestIndexAndSelector(unittest.TestCase):
     def test_build_queue_all_discovers_final_cases(self):
         with tempfile.TemporaryDirectory() as td:
             case_root, case_dir = temp_case(td)
-            env = {"TE_CASES_DIR": str(case_root), "TE_RAW_DIR": str(FIX / "raw")}
+            env = {"TE_CASES_DIR": str(case_root), "TE_RAW_DIR": str(FIX / "raw"), "TE_CONFIG": str(Path(td) / "no-config.json")}
             r = run_cmd([sys.executable, "finalize_case.py", "999000001"], env=env)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             summary = {"case_id": "999000001", "runs": [
@@ -509,11 +509,13 @@ class TestWave1Fixes(unittest.TestCase):
         pat = build_index.TOKEN_RE
         self.assertEqual(pat.findall("Grant 101134993."), ["101134993"])
         self.assertEqual(pat.findall("Ref SI2.101134993 in FTS"), ["101134993"])
+        self.assertEqual(pat.findall("VAT EE101096243"), [])
         self.assertEqual(pat.findall("Amount 101134993.50 EUR"), [])
         self.assertEqual(pat.findall("Prefix 99.101134993"), [])
-        id_re = re.compile(r"(?<!\d)(?:(?<=[A-Za-z]\d\.)|(?<!\d\.))101134993(?!\d)(?!\.\d)")
+        id_re = re.compile(r"(?<![A-Za-z\d])(?:(?<=[A-Za-z]\d\.)|(?<!\d\.))101134993(?![A-Za-z\d])(?!\.\d)")
         self.assertIsNotNone(id_re.search("Grant 101134993."))
         self.assertIsNotNone(id_re.search("SI2.101134993"))
+        self.assertIsNone(id_re.search("EE101134993"))
         self.assertIsNone(id_re.search("101134993.50"))
         # extract_facts is importable cleanly and omits overlap dump by default
         reg = extract_facts.extract_facts("999000001", raw_dir=FIX / "raw")
@@ -534,7 +536,7 @@ class TestWave1Fixes(unittest.TestCase):
     def test_build_queue_mono_model_and_medium_effort(self):
         with tempfile.TemporaryDirectory() as td:
             case_root, case_dir = temp_case(td)
-            env = {"TE_CASES_DIR": str(case_root), "TE_RAW_DIR": str(FIX / "raw")}
+            env = {"TE_CASES_DIR": str(case_root), "TE_RAW_DIR": str(FIX / "raw"), "TE_CONFIG": str(Path(td) / "no-config.json")}
             r = run_cmd([sys.executable, "finalize_case.py", "999000001"], env=env)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             # Simulate mono-model SELECTION.md without selection.json (fallback regex check)
@@ -692,7 +694,8 @@ class TestWave1Fixes(unittest.TestCase):
             mb_facts = json.loads(mb_fp.read_text(encoding="utf-8"))
             mb_facts["verdict"]["Constat"] = "Signaler une anomalie"
             mb_fp.write_text(json.dumps(mb_facts, ensure_ascii=False), encoding="utf-8")
-            rc, final_md, _ = select_best.select_case("999000001", case_dir, case_dir / "runs")
+            with patch.dict(os.environ, {"TE_CONFIG": str(Path(td) / "no-config.json")}):
+                rc, final_md, _ = select_best.select_case("999000001", case_dir, case_dir / "runs")
             self.assertEqual(rc, 2)
             self.assertIsNone(final_md)
             self.assertFalse((case_dir / "FINAL" / "TE-999000001.md").exists())
@@ -1018,6 +1021,105 @@ class TestWave3Capabilities(unittest.TestCase):
             stxt = (sdir / "sources.txt").read_text(encoding="utf-8")
             self.assertIn("cordis-h2020projects-csv.zip", stxt)
             self.assertNotIn("cordis-HORIZONprojects-csv.zip", stxt)
+
+    def test_vat_exclusion_rounding_guard_render_polish_and_html_date(self):
+        from te_audit import data as te_data, render as te_render, scan as te_scan
+        # 1. HTML /fr & /reporting update date parsing (FR/EN months + ISO contentUpdateDate priority)
+        self.assertEqual(
+            te_data.parse_cordis_html_update_date("Dernière mise à jour: 4 Novembre 2024"),
+            "2024-11-04",
+        )
+        self.assertEqual(
+            te_data.parse_cordis_html_update_date("Last update: 4 November 2024"),
+            "2024-11-04",
+        )
+        self.assertEqual(
+            te_data.parse_cordis_html_update_date("Dernière mise à jour: 12 Février 2025"),
+            "2025-02-12",
+        )
+        self.assertEqual(
+            te_data.parse_cordis_html_update_date(
+                '<meta name="contentUpdateDate" content="2025-03-09T10:00:00">Dernière mise à jour: 4 Novembre 2024'
+            ),
+            "2025-03-09",
+        )
+
+        # 2. render.py singular organization.csv + deduplicated version prefix
+        fb = json.loads((FIX / "case" / "facts-base.json").read_text(encoding="utf-8"))
+        fb["cordis"]["org_csv_lines"] = [100105, 100105]
+        analysis = {
+            "verdict": {
+                "Constat": "Analyse simple", "Résultat du calcul": "Calcul reproduit",
+                "Signalement associé": "Aucun", "Pertinence": "Intérêt documenté",
+            },
+            "confidence": "moyenne",
+            "sources_versions": {
+                "[1]": "version Dernière mise à jour: 4 Novembre 2024",
+                "[2]": "consultée le 2026-12-31; version non datée",
+                "[3]": "Last update: 4 November 2024",
+            },
+            "qualitative_claims": [{"ref": "[1]", "quote": "Projet clôturé le 30 Juin 2024"}],
+            "conclusion": "Calcul reproduit.",
+            "analyse_financement": "« Projet clôturé le 30 Juin 2024 ».",
+            "objectifs_resultats": "OK.",
+            "pertinence_limites": "Limites.",
+            "limitations": [],
+        }
+        md_out, _ = te_render.render_case_outputs(fb, analysis, "Demo", "high", verified_date="2026-12-31")
+        self.assertIn("organization.csv ligne 100105,", md_out)
+        self.assertNotIn("lignes 100105 à 100105", md_out)
+        self.assertNotIn("version version", md_out)
+        self.assertNotIn("version Dernière mise à jour", md_out)
+        self.assertNotIn("version consultée le", md_out)
+        self.assertIn("[1] version 4 Novembre 2024", md_out)
+        self.assertIn("[2] version non datée", md_out)
+
+        # 3. FTS column exclusions (VAT / registration / address / IBAN) + scan < 1 EUR rounding tolerance
+        with tempfile.TemporaryDirectory() as td:
+            raw = Path(td) / "raw"
+            raw.mkdir()
+            projs = [
+                "101096243;EXCEED;SIGNED;2024-01-01;2028-12-31;;2500000;2500000;2023-07-27;ExCEED test;HORIZON\n",
+                "190185351;ROUND;SIGNED;2023-01-01;2025-12-31;;2495788.75;2495788.75;2022-12-01;Rounding test;HORIZON\n",
+                "101070891;NEMO;SIGNED;2023-01-01;2026-12-31;;2951565.88;2951565.88;2022-12-01;Real over ceiling;HORIZON\n",
+            ]
+            orgs = [
+                "101096243;901;Org A;coordinator;false;2500000;2500000;2500000;FR\n",
+                "190185351;902;Org B;coordinator;false;2495788.75;2495788.75;2495788.75;DE\n",
+                "101070891;903;Org C;coordinator;false;2951565.88;2951565.88;2951565.88;IT\n",
+            ]
+            self._make_zip(raw / "cordis-HORIZONprojects-csv.zip", projs, orgs)
+            fts_header = (
+                "Reference (Budget),VAT number of beneficiary,Main registration number of beneficiary,"
+                "Address,Postal code,NUTS2,Budget line number,IBAN,"
+                "Commitment contracted amount (EUR) (A),Additional/Reduced amount (EUR) (B),"
+                "Commitment total amount (EUR) (A+B),Commitment consumed amount (EUR),"
+                "Subject of grant or contract,Project ID,Project Acronym\n"
+            )
+            (raw / "2022_FTS_dataset_en.csv").write_text(
+                fts_header
+                + "JAG.1,EE101096243,101096243,101096243 Rd,101096243,EE,101096243,EE101096243,5000000,0,5000000,5000000,101094065 - OLAMUR,N/A,OLAMUR\n"
+                + "JAG.2,DE1,N/A,Addr,12345,DE,01,DE1,2495789.00,0,2495789.00,2495789.00,190185351 - ROUND,N/A,ROUND\n"
+                + "JAG.3,IT1,N/A,Addr,12345,IT,01,IT1,3406233.00,0,3406233.00,3406233.00,101070891 - NEMO,N/A,NEMO\n",
+                encoding="utf-8",
+            )
+            files = {
+                p.name: {"bytes": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                for p in sorted(raw.iterdir()) if p.is_file()
+            }
+            (raw / "manifest.json").write_text(json.dumps({"files": files}), encoding="utf-8")
+            # CSV fallback check
+            reg_csv = te_data.extract_facts("101096243", raw_dir=raw)
+            self.assertEqual(reg_csv["fts"]["exact_project_id_hits"], 0)
+            # Indexed check + scan check
+            te_data.build_index(raw_dir=raw, out=raw / "index.db", programme="horizon")
+            reg_idx = te_data.extract_facts("101096243", raw_dir=raw)
+            self.assertEqual(reg_idx["fts"]["exact_project_id_hits"], 0)
+            over = {
+                f["id"] for f in te_scan.scan_index(raw_dir=raw)["flags"]
+                if f["kind"] == "fts_anomaly" and f["subtype"] == "fts_over_ceiling"
+            }
+            self.assertEqual(over, {"101070891"})
 
 
 if __name__ == "__main__":

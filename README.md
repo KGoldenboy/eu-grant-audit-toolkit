@@ -33,7 +33,7 @@ Toutes les anciennes commandes racine (`download_raw.py`, `build_index.py`, `ext
 | `sync [--years ...] [--programme horizon\|h2020\|all]` | Télécharge les archives officielles CORDIS (ZIP validé) et FTS (en-têtes CSV validés) + `raw/manifest.json` (SHA-256). |
 | `index [--programme horizon\|h2020\|all]` | Construit `raw/index.db` (SQLite + `FTS5` si disponible, sinon table de tokens indexée). |
 | `scan [--out audit.json] [--limit N] [--programme ...]` | Radar déterministe SQL sur `index.db` : `allocation_gap` (avec pré-étiquetage `uk_ch_associated_partner`), `terminated` (`Annulation` / `Arrêt en cours de projet` + `fts_consumed`), `fts_anomaly` (conflits / dépassements), `overlap` (≥ 2 PIC communs + dates + similarité). |
-| `prepare <ID> [--programme ...] [--skip-api-check] [--skip-xml]` | Prépare un dossier (`raw/`, `sources.txt`, `facts-base.json` enrichi des conflits FTS et de `contentUpdateDate` via CORDIS `?format=xml`). |
+| `prepare <ID> [--programme ...] [--skip-api-check] [--with-xml]` | Prépare un dossier (`raw/`, `sources.txt`, `facts-base.json` enrichi des conflits FTS et de la date officielle de mise à jour extraite en ISO depuis le HTML `/fr` ; `--with-xml` optionnel pour tenter `?format=xml`). |
 | `run <ID> [--mode assisted\|raw] [--model slug]` | Exécute les modèles configurés en parallèle avec prompt caching, retry exponentiel `429/5xx`, température `0` par défaut et autocorrection in-process. |
 | `finalize <ID>` | Extrait `registry.json` + `expected-audit.json`, arbitre les runs (bloque sur désaccord critique `Signaler une anomalie` ou `Calcul reproduit` vs `Contesté`), produit `FINAL/TE-<ID>.md`, `SELECTION.md` et `selection.json`. |
 | `audit <ID> [--mode assisted\|raw]` | Enchaîne `prepare -> run -> finalize` in-process. |

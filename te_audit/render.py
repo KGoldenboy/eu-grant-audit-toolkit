@@ -42,13 +42,34 @@ def _sources_for_case(facts_base):
     ]
 
 
+def _clean_version(raw, fallback):
+    """Nettoie les préfixes redondants ('version', 'Dernière mise à jour:', 'consultée le') dans sources_versions."""
+    s = _clean_prose(raw)
+    if not s:
+        return fallback
+    s = re.sub(r"^(?:version\s*[:\-–—]?\s*)+", "", s, flags=re.I)
+    s = re.sub(r"^(?:derni[èe]re\s+mise\s+[àa]\s+jour|last\s+update)\s*[:\-–—]?\s*", "", s, flags=re.I)
+    s = re.sub(r";\s*version\b", ";", s, flags=re.I)
+    s = re.sub(r"\bversion\s+version\b", "version", s, flags=re.I)
+    s = s.strip(" :;,-–—")
+    if not s or re.fullmatch(r"non\s+dat[ée]e", s, flags=re.I):
+        return fallback
+    if re.fullmatch(r"consult[ée]e?\s+le\s+\d{4}-\d{2}-\d{2}", s, flags=re.I):
+        return fallback
+    s = re.sub(r"^consult[ée]e?\s+le\s+\d{4}-\d{2}-\d{2}\s*[;,]\s*", "", s, flags=re.I).strip(" :;,-–—")
+    return s or fallback
+
+
 def _traceability_line(facts_base):
     c = facts_base.get("cordis") or {}
     f = facts_base.get("fts") or {}
     proj_line = c.get("project_csv_line")
     org_lines = c.get("org_csv_lines") or []
     if isinstance(org_lines, list) and len(org_lines) >= 2:
-        org_txt = f"organization.csv lignes {org_lines[0]} à {org_lines[1]}"
+        if org_lines[0] == org_lines[1]:
+            org_txt = f"organization.csv ligne {org_lines[0]}"
+        else:
+            org_txt = f"organization.csv lignes {org_lines[0]} à {org_lines[1]}"
     elif isinstance(org_lines, list) and len(org_lines) == 1:
         org_txt = f"organization.csv ligne {org_lines[0]}"
     else:
@@ -92,9 +113,9 @@ def _build_skeleton(facts_base, model_label, verdict, verified_date, sources_ver
     smeta = facts_base.get("sources_meta") or {}
     default_ver = str(smeta.get("cordis_content_update_date") or verified_date[:4])
     ver_map = sources_versions if isinstance(sources_versions, dict) else {}
-    v1 = _clean_prose(ver_map.get("[1]") or default_ver)
-    v2 = _clean_prose(ver_map.get("[2]") or verified_date[:4])
-    v3 = _clean_prose(ver_map.get("[3]") or default_ver)
+    v1 = _clean_version(ver_map.get("[1]"), default_ver)
+    v2 = _clean_version(ver_map.get("[2]"), verified_date[:4])
+    v3 = _clean_version(ver_map.get("[3]"), default_ver)
 
     term_label = _termination_label(c)
     sum_net = c.get("sum_net_ec_contribution", "Non calculable")
