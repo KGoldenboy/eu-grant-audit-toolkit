@@ -720,5 +720,44 @@ class TestWave1Fixes(unittest.TestCase):
                 sc, _, _ = export_scorecard.build_scorecard("999000001", "model-a", {"contributor": {"github_handle": "real-user"}})
             self.assertEqual(sc["sources"][0]["accessed_date"], "2026-12-30")
 
+
+class TestWave2UnifiedCLI(unittest.TestCase):
+    def test_te_cli_end_to_end_offline(self):
+        with tempfile.TemporaryDirectory() as td:
+            raw = Path(td) / "raw"
+            shutil.copytree(FIX / "raw", raw)
+            files = {
+                p.name: {"bytes": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                for p in sorted(raw.iterdir()) if p.is_file()
+            }
+            (raw / "manifest.json").write_text(json.dumps({"files": files}), encoding="utf-8")
+            case_root, case_dir = temp_case(td)
+            cfg = Path(td) / "config.json"
+            cfg.write_text(json.dumps({
+                "contributor": {"github_handle": "real-cli-user"},
+                "models": [{"slug": "model-a", "label": "Demo Model A", "effort": "high", "priority": 0, "brand": "openai"}],
+            }), encoding="utf-8")
+            env = {"TE_CASES_DIR": str(case_root), "TE_RAW_DIR": str(raw), "TE_CONFIG": str(cfg)}
+
+            r = run_cmd([sys.executable, "te.py", "index", "--raw-dir", str(raw), "--out", str(raw / "index.db")], env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            r = run_cmd([sys.executable, "te.py", "prepare", "999000001", "--skip-api-check", "--refresh-base"], env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            md = case_dir / "runs" / "TE-999000001__model-a__high.md"
+            fp = case_dir / "runs" / "facts-999000001__model-a__high.json"
+            r = run_cmd([sys.executable, "te.py", "check", "--format-only", str(md), str(fp), "--allow-suffixed-name"], env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            r = run_cmd([sys.executable, "te.py", "finalize", "999000001", "--config", str(cfg)], env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue((case_dir / "FINAL" / "TE-999000001.md").exists())
+            self.assertTrue((case_dir / "selection.json").exists())
+            qout = Path(td) / "queue.md"
+            r = run_cmd([sys.executable, "te.py", "queue", "--all", "--cases-dir", str(case_root), "--out", str(qout)], env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("999000001", qout.read_text(encoding="utf-8"))
+            r = run_cmd([sys.executable, "te.py", "scorecard", "999000001", "model-a", "--config", str(cfg)], env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue((case_dir / "scorecard-model-a.json").exists())
+
 if __name__ == "__main__":
     unittest.main()
