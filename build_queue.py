@@ -80,13 +80,21 @@ def case_info(case_id, cases_dir=ROOT / "cases"):
         metrics = _metrics_from_summary(cdir)
     else:
         metrics = _metrics_from_meta(cdir)
-    cat = flag["kind"]
+    cap_val = flag.get("cap")
+    if cap_val is None:
+        try:
+            cap_val = float(str(reg.get("cordis", {}).get("plafond_ue", "0")).replace(",", "."))
+        except (TypeError, ValueError):
+            cap_val = 0.0
+    cat = flag.get("kind") or "unknown"
+    if cat == "unknown":
+        cat = "non signalé"
     if flag.get("other"):
         cat += f" ({flag['other']})"
     url_line = re.search(r"URLs : (.+)", sel)
     urls = url_line.group(1).strip() if url_line else ""
     return {
-        "id": case_id, "cat": cat, "cap": f"{flag['cap']:.2f}", "cap_val": float(flag["cap"]),
+        "id": case_id, "cat": cat, "cap": f"{float(cap_val):.2f}", "cap_val": float(cap_val),
         "fts": fts, "statut": "FINAL", "retenu": retenu, "car": ln, "cit": cit, "ed": ed,
         "cost": metrics["cost"], "cost_val": metrics["cost_val"], "dur": metrics["dur"],
         "fichier": f"cases/{case_id}/FINAL/TE-{case_id}.md", "urls": urls,
