@@ -5,12 +5,12 @@
   "site_base": "https://transparence-europe.encouragingskylark16.chatgpt.site",
   "models": [
     {
-      "slug": "kimi-k32-flash",
-      "label": "Kimi K3.2 Flash",
+      "slug": "hy41-flash",
+      "label": "Hy4.1 flash",
       "provider": "openai_compatible",
       "base_url": "https://opencode.ai/inference/go/openai/v1",
       "api_key_env": "OPENCODE_GO_API_KEY",
-      "model_id": "kimi-k3.2-flash",
+      "model_id": "hy4-flash",
       "effort": "high",
       "priority": 0,
       "brand": "other",
@@ -19,17 +19,22 @@
       "usage_url": "https://opencode.ai/inference/go/v1/usage"
     },
     {
-      "slug": "hy41-flash",
-      "label": "Hy4.1 flash",
+      "slug": "deepseek-v41-flash",
+      "label": "DeepSeek V4.1 Flash 1214",
       "provider": "openai_compatible",
       "base_url": "https://opencode.ai/inference/go/openai/v1",
       "api_key_env": "OPENCODE_GO_API_KEY",
-      "model_id": "hy4-flash",
+      "model_id": "deepseek-v4.1-flash",
       "effort": "high",
       "priority": 1,
-      "brand": "other",
+      "brand": "deepseek",
       "send_temperature": false,
       "send_reasoning_effort": true,
+      "pricing": {
+        "input": 0.15,
+        "output": 0.6,
+        "cached_input": 0.003
+      },
       "usage_url": "https://opencode.ai/inference/go/v1/usage"
     }
   ]

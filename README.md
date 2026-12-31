@@ -29,7 +29,7 @@ Copiez un preset de `examples/configs/` vers `config.json` et ajustez `models` :
 | `chatgpt-claude.json` | OpenAI + Anthropic `https://api.anthropic.com/v1/messages` |
 | `openrouter.json` | OpenRouter `https://openrouter.ai/api/v1` |
 | `ollama-local.json` | Ollama `http://localhost:11434/v1` (sans clé API) |
-| `opencode-go.json` | OpenCode Go `https://opencode.ai/inference/go/openai/v1` (URL vérifiée, exemple Kimi + Hy4.1) |
+| `opencode-go.json` | OpenCode Go `https://opencode.ai/inference/go/openai/v1` (URL vérifiée, exemple Hy4.1 priority 0 + DeepSeek V4.1 Flash 1214 priority 1) |
 
 Chaque modèle déclare `slug`, `label`, `provider` (`openai_compatible` ou `anthropic`), `base_url`, `api_key_env`, `model_id`, `effort`, `priority`, `brand` (`openai`/`xai`/`anthropic`/`google`/`deepseek`/`mistral`/`qwen`/`other`). Champs optionnels : `send_temperature` (défaut `true`, mettre `false` pour les modèles de raisonnement Kimi/`o*`/`gpt-5*`), `send_reasoning_effort` (défaut `false`, envoie `reasoning_effort: <effort>`), `headers` (en-têtes personnalisés), `pricing` (`input`/`output`/`cached_input`/`cache_write` USD par million de tokens pour estimer `cost`), `usage_url`. **Vérifiez les `model_id` actifs chez chaque fournisseur avant de lancer** (les noms évoluent) ; pour un endpoint dont l'URL n'est pas fournie, remplacez le placeholder par votre `base_url`. Tout endpoint compatible OpenAI (LM Studio, vLLM, Mistral, DeepSeek, Gemini via passerelle OpenAI-compatible, etc.) fonctionne avec `provider: "openai_compatible"`.
 
